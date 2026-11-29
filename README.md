@@ -85,7 +85,10 @@ Upload up to 8 photos of looks you love. WhaToWear reads dominant colours, contr
     - **Today is Fixed & Instant (`0ms` wait)**: Opening the app immediately presents today's locked outfit with zero AI wait or mid-view outfit swaps—promoting the outfit pre-verified in the background the day before (synced across devices via `nextDayMainLock` and `nextDayExerciseLock`).
     - **Background Next-Day AI Verification**: While today's outfit stays fixed, WhaToWear silently prepares and verifies **tomorrow's** Main Outfit and Morning Exercise Outfit in the background using tomorrow's forecast (`weather.tomorrow`), day-of-week formality, 7-day rotation (strictly excluding today's worn/locked pieces), `gemini-2.5-pro` / `gemini-2.5-flash` deep thinking, side-by-side **Visual Comparison Boards**, and the **AI Sanity & Front-Branding Critics**—complete with a live `✅ 🌙 Tomorrow AI-Ready (Peek)` status pill and Evening Preview integration.
     - On-demand **✨ AI Re-Decide**, **👟 Compare Shoes with AI**, and **🎯 Special Occasion** controls remain available anytime you explicitly ask AI to restyle today.
-  - Displays a **7-Day Freshness Rating Badge** (`✨ 100% Fresh · 7-Day Rested`), shows per-item **Resting Cooldown** badges and a **`🚫 Disabled (N)` Audit Filter** (with `disabledAt` duration tracking, longest-disabled sorting, `14+ day` warnings, and 1-click **Enable All**) in *My Wardrobe*, and offers a 1-click **🧺 Reset 7-Day Cooldown (Fresh Laundry)** control inside *Wardrobe Illusion & Rotation Memory*.
+  - Displays a **7-Day Freshness Rating Badge** (`✨ 100% Fresh · 7-Day Rested`), shows per-item **Resting Cooldown** badges, a **`🧺 Washing (N)` 2-Day Pause Filter**, and a **`🚫 Disabled (N)` Audit Filter** (with `disabledAt` duration tracking, longest-disabled sorting, `14+ day` warnings, and 1-click **Enable All**) in *My Wardrobe*, and offers a 1-click **🧺 Reset 7-Day Cooldown (Fresh Laundry)** control inside *Wardrobe Illusion & Rotation Memory*.
+  - **Per-Piece `🧺 Not Available` (2-Day Wash Pause) vs `👎 Dislike` (Today Only)**:
+    - **`👎 Dislike`**: Swaps just that piece out of today's combination while keeping the piece eligible as normal starting tomorrow.
+    - **`🧺 Not Available`**: Swaps the piece out immediately (across both Main and Morning Exercise outfits if active in both) and pauses suggestions for **2 days** (today and tomorrow, including background tomorrow AI verification) while the garment is being washed, automatically returning to rotation on day 3 (or 1-tap early in *My Wardrobe*).
   - **"📌 I'm Wearing This Today!"** and **"📌 Wearing for Workout!"** buttons log wears, increment wardrobe counts, and sync cooldown state across devices.
 
 ### 6. 🛍️ Pieces to Buy & AI Studio Product Photography (`@google/genai`)
@@ -117,6 +120,9 @@ Upload up to 8 photos of looks you love. WhaToWear reads dominant colours, contr
 - **Always Proposes a Belt Color (Coordinated with Accessories)**:
   - Every daily and Trip Mode outfit **always proposes an ideal belt color** (with a color swatch, shade name such as *Rich Cognac / Amber Brown Leather*, *Classic Black Leather*, *Warm Saddle Tan*, and styling rationale coordinated with your shoes and bottoms).
   - Automatically selects the best-matching **Belt** from your **Accessories** category (`subType: 'Belt'`), or offers a 1-click **＋ Save "... Belt" to My Accessories** button if you haven't added one yet.
+- **🧦 Socks Colour Suggestion — 1st & 2nd Option (Evaluated Last)**:
+  - Computed **at the end after every other piece in the outfit is selected** (across *Today's Outfit*, *Morning Exercise Outfit*, *Tomorrow Preview*, and *Trip Mode*).
+  - Presents distinct **1st Option** and **2nd Option** sock colours with swatches, cut/fabric guidance (e.g., *Cotton Crew*, *Fine Ribbed Dress Crew*, *Athletic Ankle / Quarter*, *Invisible Liner*), and styling rationale bridging your trousers/shorts, footwear, and upper layers.
 
 ### 9. 📈 Diurnal Weather Chart (Temperature Curve + Rain Probability Bars) & Home Flow
 - **Home Page Priority Flow**:

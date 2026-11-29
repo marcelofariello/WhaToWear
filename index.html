@@ -840,6 +840,7 @@ body {
 .outfit-item:nth-child(5) { animation-delay: 0.20s; }
 .outfit-item:nth-child(6) { animation-delay: 0.24s; }
 .outfit-item:nth-child(7) { animation-delay: 0.28s; }
+.outfit-item:nth-child(8) { animation-delay: 0.32s; }
 
 .outfit-item .item-color {
   width: 86px;
@@ -4995,6 +4996,290 @@ function toggleDislikedSubType(subType) {
   toast(added ? `🚫 Added "${subType}" to Never Suggest list` : `✓ Allowed "${subType}" again`);
 }
 
+const UNAVAILABLE_PAUSE_DAYS = 2; // In wash / not available: pauses suggestions for 2 days (today & tomorrow)
+
+function shiftDateKeySafe(dateKey, deltaDays) {
+  if (typeof addDays === 'function') return addDays(dateKey, deltaDays);
+  const d = new Date(String(dateKey).slice(0, 10) + 'T12:00:00');
+  d.setDate(d.getDate() + deltaDays);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function getUnavailableItemsMap() {
+  const raw = safeJSON('wtw_unavailable_items', null);
+  const map = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? { ...raw } : {};
+  const todayKey = typeof getOutfitDayKey === 'function' ? getOutfitDayKey() : new Date().toISOString().slice(0, 10);
+  const pruneCutoff = shiftDateKeySafe(todayKey, -7);
+  let dirty = false;
+
+  // Also hydrate from wardrobe item fields if any synced item has newer unavailable metadata
+  if (Array.isArray(wardrobe)) {
+    wardrobe.forEach(w => {
+      if (!w || !w.id || !w.unavailableUntil) return;
+      const cur = map[w.id];
+      const itemTs = typeof w.unavailableMarkedAt === 'number' ? w.unavailableMarkedAt : 0;
+      if (!cur || (itemTs > (Number(cur.updatedAt) || 0))) {
+        map[w.id] = {
+          untilDate: String(w.unavailableUntil).slice(0, 10),
+          markedDate: shiftDateKeySafe(String(w.unavailableUntil).slice(0, 10), -UNAVAILABLE_PAUSE_DAYS),
+          updatedAt: itemTs || Date.now(),
+          cleared: false
+        };
+        dirty = true;
+      }
+    });
+  }
+
+  Object.keys(map).forEach(id => {
+    const entry = map[id];
+    if (!entry || typeof entry !== 'object') {
+      delete map[id];
+      dirty = true;
+      return;
+    }
+    if (entry.cleared) {
+      if (!entry.updatedAt || (Date.now() - Number(entry.updatedAt)) > 7 * 86400000) {
+        delete map[id];
+        dirty = true;
+      }
+      return;
+    }
+    if (!entry.untilDate || String(entry.untilDate) <= pruneCutoff) {
+      delete map[id];
+      dirty = true;
+    }
+  });
+
+  if (dirty) {
+    try { localStorage.setItem('wtw_unavailable_items', JSON.stringify(map)); } catch {}
+  }
+  return map;
+}
+
+function saveUnavailableItemsMap(map) {
+  try {
+    localStorage.setItem('wtw_unavailable_items', JSON.stringify(map || {}));
+  } catch {}
+}
+
+function mergeUnavailableItemsMaps(localMap, remoteMap, clearedAt = 0) {
+  const merged = {};
+  const ids = new Set([
+    ...Object.keys(localMap || {}),
+    ...Object.keys(remoteMap || {})
+  ]);
+  ids.forEach(id => {
+    const a = localMap ? localMap[id] : null;
+    const b = remoteMap ? remoteMap[id] : null;
+    const chosen = (!b || ((Number(a?.updatedAt) || 0) >= (Number(b?.updatedAt) || 0))) ? a : b;
+    if (!chosen) return;
+    if (clearedAt > 0 && (Number(chosen.updatedAt) || 0) <= clearedAt && !chosen.cleared) {
+      return;
+    }
+    merged[id] = chosen;
+  });
+  if (Array.isArray(wardrobe)) {
+    wardrobe.forEach(w => {
+      if (!w || !w.id) return;
+      const rec = merged[w.id];
+      if (rec && !rec.cleared && rec.untilDate) {
+        w.unavailableUntil = rec.untilDate;
+        w.unavailableMarkedAt = Number(rec.updatedAt) || Date.now();
+      } else if (w.unavailableUntil && (!rec || rec.cleared || (clearedAt > 0 && (Number(w.unavailableMarkedAt) || 0) <= clearedAt))) {
+        w.unavailableUntil = null;
+        w.unavailableMarkedAt = null;
+      }
+    });
+  }
+  return merged;
+}
+
+function getEffectiveUnavailableUntil(itemOrId) {
+  if (!itemOrId) return null;
+  const id = typeof itemOrId === 'string' ? itemOrId : itemOrId.id;
+  if (!id) return null;
+  const map = getUnavailableItemsMap();
+  const entry = map[id];
+  const itemObj = typeof itemOrId === 'object' ? itemOrId : (Array.isArray(wardrobe) ? wardrobe.find(w => w.id === id) : null);
+  const clearedAt = parseInt(localStorage.getItem('wtw_unavailable_cleared_at') || '0', 10) || 0;
+
+  if (entry) {
+    if (entry.cleared) return null;
+    if (clearedAt > 0 && (Number(entry.updatedAt) || 0) <= clearedAt) return null;
+    return entry.untilDate || null;
+  }
+  if (itemObj && itemObj.unavailableUntil) {
+    if (clearedAt > 0 && (Number(itemObj.unavailableMarkedAt) || 0) <= clearedAt) return null;
+    return String(itemObj.unavailableUntil).slice(0, 10);
+  }
+  return null;
+}
+
+function isItemUnavailableOnDate(itemOrId, refDateKey = null) {
+  const untilDate = getEffectiveUnavailableUntil(itemOrId);
+  if (!untilDate) return false;
+  const dateKey = (refDateKey ? String(refDateKey).slice(0, 10) : null)
+    || (typeof getOutfitDayKey === 'function' ? getOutfitDayKey() : new Date().toISOString().slice(0, 10));
+  return dateKey < untilDate;
+}
+
+function getUnavailableIdSet(refDateKey = null) {
+  const dateKey = (refDateKey ? String(refDateKey).slice(0, 10) : null)
+    || (typeof getOutfitDayKey === 'function' ? getOutfitDayKey() : new Date().toISOString().slice(0, 10));
+  const ids = new Set();
+  const map = getUnavailableItemsMap();
+  Object.keys(map).forEach(id => {
+    const rec = map[id];
+    if (rec && !rec.cleared && rec.untilDate && dateKey < rec.untilDate) {
+      ids.add(id);
+    }
+  });
+  if (Array.isArray(wardrobe)) {
+    wardrobe.forEach(w => {
+      if (w && w.id && isItemUnavailableOnDate(w, dateKey)) {
+        ids.add(w.id);
+      }
+    });
+  }
+  return ids;
+}
+
+function getItemUnavailableInfo(itemOrId, refDateKey = null) {
+  const dateKey = (refDateKey ? String(refDateKey).slice(0, 10) : null)
+    || (typeof getOutfitDayKey === 'function' ? getOutfitDayKey() : new Date().toISOString().slice(0, 10));
+  const untilDate = getEffectiveUnavailableUntil(itemOrId);
+  if (!untilDate || !(dateKey < untilDate)) return null;
+  const dNow = new Date(dateKey + 'T12:00:00');
+  const dUntil = new Date(untilDate + 'T12:00:00');
+  const daysLeft = Math.max(1, Math.round((dUntil.getTime() - dNow.getTime()) / 86400000));
+  const availableLabel = dUntil.toLocaleDateString('en-US', { weekday: 'short', day: 'numeric', month: 'short' });
+  return {
+    untilDate,
+    daysLeft,
+    availableLabel,
+    shortLabel: daysLeft === 2 ? `2d left (today & tomorrow)` : `${daysLeft}d left`,
+    badgeLabel: `🧺 Washing · ${daysLeft}d left · Back ${availableLabel}`
+  };
+}
+
+function setWardrobeItemUnavailableForDays(itemId, days = UNAVAILABLE_PAUSE_DAYS) {
+  if (!itemId) return null;
+  const todayKey = typeof getOutfitDayKey === 'function' ? getOutfitDayKey() : new Date().toISOString().slice(0, 10);
+  const untilDate = shiftDateKeySafe(todayKey, Math.max(1, days));
+  const now = Date.now();
+  const map = getUnavailableItemsMap();
+  map[itemId] = {
+    untilDate,
+    markedDate: todayKey,
+    updatedAt: now,
+    cleared: false
+  };
+  saveUnavailableItemsMap(map);
+
+  const it = Array.isArray(wardrobe) ? wardrobe.find(w => w.id === itemId) : null;
+  if (it) {
+    it.unavailableUntil = untilDate;
+    it.unavailableMarkedAt = now;
+    it.updatedAt = now;
+    saveLocalDataOnly();
+    if (typeof syncWardrobeItemsToCloud === 'function') {
+      syncWardrobeItemsToCloud([it]).catch(() => {});
+    }
+  }
+  if (typeof syncDailyOutfitsToCloud === 'function' && !isApplyingRemoteCloudData) {
+    syncDailyOutfitsToCloud();
+  }
+  return getItemUnavailableInfo(itemId, todayKey);
+}
+
+function clearItemUnavailable(itemId, opts = {}) {
+  if (!itemId) return;
+  const now = Date.now();
+  const map = getUnavailableItemsMap();
+  map[itemId] = {
+    untilDate: null,
+    markedDate: null,
+    updatedAt: now,
+    cleared: true
+  };
+  saveUnavailableItemsMap(map);
+
+  const it = Array.isArray(wardrobe) ? wardrobe.find(w => w.id === itemId) : null;
+  if (it) {
+    it.unavailableUntil = null;
+    it.unavailableMarkedAt = now;
+    it.updatedAt = now;
+    saveLocalDataOnly();
+    if (typeof syncWardrobeItemsToCloud === 'function') {
+      syncWardrobeItemsToCloud([it]).catch(() => {});
+    }
+  }
+  if (!opts.skipSync && typeof syncDailyOutfitsToCloud === 'function' && !isApplyingRemoteCloudData) {
+    syncDailyOutfitsToCloud();
+  }
+  if (!opts.silent) {
+    renderWardrobe();
+    renderOutfit();
+    if (typeof scheduleBackgroundNextDayVerification === 'function') {
+      scheduleBackgroundNextDayVerification({ delayMs: 900 });
+    }
+    toast(`✅ "${it ? it.name : 'Piece'}" is clean & available in your outfit rotation again!`);
+  }
+}
+
+function clearAllUnavailableItems(opts = {}) {
+  const todayKey = typeof getOutfitDayKey === 'function' ? getOutfitDayKey() : new Date().toISOString().slice(0, 10);
+  const activeIds = Array.from(getUnavailableIdSet(todayKey));
+  if (activeIds.length === 0) {
+    if (!opts.silent) toast('No items are currently marked Not Available / Washing.');
+    return;
+  }
+  const now = Date.now();
+  try { localStorage.setItem('wtw_unavailable_cleared_at', String(now)); } catch {}
+  const map = getUnavailableItemsMap();
+  activeIds.forEach(id => {
+    map[id] = { untilDate: null, markedDate: null, updatedAt: now, cleared: true };
+  });
+  saveUnavailableItemsMap(map);
+
+  const touched = [];
+  (wardrobe || []).forEach(it => {
+    if (it && it.unavailableUntil) {
+      it.unavailableUntil = null;
+      it.unavailableMarkedAt = now;
+      it.updatedAt = now;
+      touched.push(it);
+    }
+  });
+  saveLocalDataOnly();
+  if (touched.length > 0 && typeof syncWardrobeItemsToCloud === 'function') {
+    syncWardrobeItemsToCloud(touched).catch(() => {});
+  }
+  if (!opts.skipSync && typeof syncDailyOutfitsToCloud === 'function' && !isApplyingRemoteCloudData) {
+    syncDailyOutfitsToCloud();
+  }
+  if (!opts.silent) {
+    if (activeFilter === 'washing') activeFilter = 'all';
+    renderWardrobe();
+    renderOutfit();
+    toast(`🧺 Marked ${activeIds.length} washed piece${activeIds.length === 1 ? '' : 's'} clean & available again!`);
+  }
+}
+
+function toggleWardrobeItemUnavailable(itemId) {
+  if (!itemId) return;
+  const it = wardrobe.find(w => w.id === itemId);
+  if (!it) return;
+  if (isItemUnavailableOnDate(it)) {
+    clearItemUnavailable(itemId);
+    return;
+  }
+  markOutfitPieceUnavailable(itemId, 'wardrobe', UNAVAILABLE_PAUSE_DAYS);
+}
+
 function getTodayDislikedIds() {
   const today = typeof getOutfitDayKey === 'function' ? getOutfitDayKey() : new Date().toISOString().slice(0, 10);
   const saved = safeJSON('wtw_today_disliked_ids', null);
@@ -5032,13 +5317,15 @@ function getSlotCandidatesForOutfit(slot, outfitState, excludedIds) {
   const allowGym = (targetFormality === 'athleisure' || targetFormality === 'lounge');
   const allowShorts = typeof areShortsAllowedToday === 'function' ? areShortsAllowedToday(targetFormality) : true;
   const allowSandals = typeof areSandalsAllowedToday === 'function' ? areSandalsAllowedToday(targetFormality) : true;
+  const todayKey = typeof getOutfitDayKey === 'function' ? getOutfitDayKey() : new Date().toISOString().slice(0, 10);
+  const unavailIds = getUnavailableIdSet(todayKey);
 
   const cooldownInfo = typeof buildRotationCooldownMap === 'function'
-    ? buildRotationCooldownMap(getOutfitDayKey(), { context: 'main' })
+    ? buildRotationCooldownMap(todayKey, { context: 'main' })
     : null;
 
   const baseFilter = (items) => {
-    const allowed = items.filter(it => it && !excludedIds.has(it.id) && !isItemDisliked(it));
+    const allowed = items.filter(it => it && !excludedIds.has(it.id) && !unavailIds.has(it.id) && !isItemDisliked(it));
     const dayOk = allowed.filter(it =>
       !isSwimwearItem(it) &&
       (allowGym || !isGymOrLoungeItem(it)) &&
@@ -5058,7 +5345,7 @@ function getSlotCandidatesForOutfit(slot, outfitState, excludedIds) {
   };
 
   if (slot === 'top') {
-    const allBaseTops = wardrobe.filter(it => it.category === 'tops' && isBaseTop(it) && !isItemDisliked(it));
+    const allBaseTops = wardrobe.filter(it => it.category === 'tops' && isBaseTop(it) && !isItemDisliked(it) && !unavailIds.has(it.id));
     const topsPool = baseFilter(allBaseTops.length > 0 ? allBaseTops : wardrobe.filter(it => it.category === 'tops'));
     const trueBases = topsPool.filter(it => isBaseTop(it));
     const pool = allBaseTops.length > 0 ? trueBases : topsPool;
@@ -5106,6 +5393,8 @@ function swapDislikedPieceMinimal(slot, prevOutfit, excludedIds, dislikedItemId 
   const bp = prevOutfit.blueprint || (typeof buildPersonalStyleBlueprint === 'function' ? buildPersonalStyleBlueprint() : null);
   const prevScore = scoreOutfitCandidate(prevOutfit, bp);
   const goodThreshold = Math.max(85, (Number.isFinite(prevScore) ? prevScore : 100) - 22);
+  const todayKey = typeof getOutfitDayKey === 'function' ? getOutfitDayKey() : new Date().toISOString().slice(0, 10);
+  const unavailIds = getUnavailableIdSet(todayKey);
 
   const trySwapWithExclusions = (exSet) => {
     let bestState = null;
@@ -5113,7 +5402,7 @@ function swapDislikedPieceMinimal(slot, prevOutfit, excludedIds, dislikedItemId 
 
     if (slot === 'belt') {
       const updated = { ...prevOutfit };
-      const allowedBelts = wardrobe.filter(a => isBeltItem(a) && !exSet.has(a.id) && !isItemDisliked(a));
+      const allowedBelts = wardrobe.filter(a => isBeltItem(a) && !exSet.has(a.id) && !unavailIds.has(a.id) && !isItemDisliked(a));
       updated.beltRec = proposeBeltForOutfit(updated.shoe, updated.bottom, updated.top, updated.outerwear || updated.midLayer, allowedBelts);
       if (updated.beltRec?.beltItem?.id === dislikedItemId) {
         updated.beltRec = { status: 'none', beltItem: null };
@@ -5128,7 +5417,7 @@ function swapDislikedPieceMinimal(slot, prevOutfit, excludedIds, dislikedItemId 
     cands1.forEach(cand => {
       const trial = { ...prevOutfit, [slot]: cand };
       if (slot === 'shoe' || slot === 'bottom' || slot === 'top') {
-        const allowedBelts = wardrobe.filter(a => isBeltItem(a) && !exSet.has(a.id) && !isItemDisliked(a));
+        const allowedBelts = wardrobe.filter(a => isBeltItem(a) && !exSet.has(a.id) && !unavailIds.has(a.id) && !isItemDisliked(a));
         trial.beltRec = proposeBeltForOutfit(trial.shoe, trial.bottom, trial.top, trial.outerwear || trial.midLayer, allowedBelts);
       }
       const sc = scoreOutfitCandidate(trial, bp);
@@ -5157,7 +5446,7 @@ function swapDislikedPieceMinimal(slot, prevOutfit, excludedIds, dislikedItemId 
         const slotCands = getSlotCandidatesForOutfit(slot, midState, exSet);
         for (const slotCand of slotCands.slice(0, 12)) {
           const trial = { ...midState, [slot]: slotCand };
-          const allowedBelts = wardrobe.filter(a => isBeltItem(a) && !exSet.has(a.id) && !isItemDisliked(a));
+          const allowedBelts = wardrobe.filter(a => isBeltItem(a) && !exSet.has(a.id) && !unavailIds.has(a.id) && !isItemDisliked(a));
           trial.beltRec = proposeBeltForOutfit(trial.shoe, trial.bottom, trial.top, trial.outerwear || trial.midLayer, allowedBelts);
           const sc = scoreOutfitCandidate(trial, bp);
           if (sc > best2Score) {
@@ -5185,9 +5474,9 @@ function swapDislikedPieceMinimal(slot, prevOutfit, excludedIds, dislikedItemId 
 
   let { bestState, changedSlots } = trySwapWithExclusions(excludedIds);
 
-  // Pass 3: If user has already cycled through all items in this slot today, wrap around excluding ONLY the just-disliked item
+  // Pass 3: If user has already cycled through all items in this slot today, wrap around excluding ONLY the just-disliked item + 2-day unavailable items
   if ((!bestState || !bestState.top || !bestState.bottom || !bestState.shoe) && dislikedItemId && excludedIds.size > 1) {
-    const minimalExclude = new Set([dislikedItemId]);
+    const minimalExclude = new Set([dislikedItemId, ...unavailIds]);
     const retry = trySwapWithExclusions(minimalExclude);
     if (retry.bestState && retry.bestState.top && retry.bestState.bottom && retry.bestState.shoe) {
       bestState = retry.bestState;
@@ -5195,12 +5484,12 @@ function swapDislikedPieceMinimal(slot, prevOutfit, excludedIds, dislikedItemId 
     }
   }
 
-  // Pass 4 (Worst case): Direct category swap on prevOutfit excluding dislikedItemId, or regenerate whole outfit
+  // Pass 4 (Worst case): Direct category swap on prevOutfit excluding dislikedItemId & 2-day unavailable items, or regenerate whole outfit
   if (!bestState || !bestState.top || !bestState.bottom || !bestState.shoe || (dislikedItemId && slot !== 'belt' && bestState[slot]?.id === dislikedItemId)) {
     const slotCatMap = { top: 'tops', midLayer: 'tops', outerwear: 'outerwear', bottom: 'bottoms', shoe: 'shoes', accessory: 'accessories' };
     const cat = slotCatMap[slot];
     const directFallbackPool = cat
-      ? wardrobe.filter(w => (slot === 'shoe' ? isShoeCategoryItem(w) : w.category === cat) && w.id !== dislikedItemId && !isItemDisliked(w) && (slot !== 'accessory' || !isBeltItem(w)))
+      ? wardrobe.filter(w => (slot === 'shoe' ? isShoeCategoryItem(w) : w.category === cat) && w.id !== dislikedItemId && !unavailIds.has(w.id) && !isItemDisliked(w) && (slot !== 'accessory' || !isBeltItem(w)))
       : [];
     if (directFallbackPool.length > 0 && prevOutfit && prevOutfit.top && prevOutfit.bottom && prevOutfit.shoe) {
       const slotPool = slot === 'top'
@@ -5216,7 +5505,7 @@ function swapDislikedPieceMinimal(slot, prevOutfit, excludedIds, dislikedItemId 
       // Pick the highest-scoring replacement from pickPool
       let chosenCand = pickPool[0];
       let chosenScore = -Infinity;
-      const allowedBelts = wardrobe.filter(a => isBeltItem(a) && !isItemDisliked(a));
+      const allowedBelts = wardrobe.filter(a => isBeltItem(a) && !unavailIds.has(a.id) && !isItemDisliked(a));
       pickPool.forEach(cand => {
         const trial = { ...prevOutfit, [slot]: cand };
         trial.beltRec = proposeBeltForOutfit(trial.shoe, trial.bottom, trial.top, trial.outerwear || trial.midLayer, allowedBelts);
@@ -5242,7 +5531,7 @@ function swapDislikedPieceMinimal(slot, prevOutfit, excludedIds, dislikedItemId 
       if (chosenScore < goodThreshold) {
         const adaptSlots = ['bottom', 'top', 'midLayer', 'outerwear'].filter(s => s !== slot && bestState[s]);
         for (const aSlot of adaptSlots) {
-          const aCands = getSlotCandidatesForOutfit(aSlot, bestState, new Set([dislikedItemId]));
+          const aCands = getSlotCandidatesForOutfit(aSlot, bestState, new Set([dislikedItemId, ...unavailIds]));
           let bestAdapt = bestState[aSlot];
           let bestAdaptScore = chosenScore;
           for (const ac of aCands.slice(0, 15)) {
@@ -5290,6 +5579,10 @@ function swapDislikedPieceMinimal(slot, prevOutfit, excludedIds, dislikedItemId 
     if (typeof saveTrip === 'function') saveTrip();
   }
 
+  if (typeof proposeSocksForOutfit === 'function') {
+    bestState.socksRec = proposeSocksForOutfit(bestState, { context: 'main' });
+  }
+
   if (typeof generateHowToWearGuide === 'function') {
     bestState.decisionProfile = generateHowToWearGuide(bestState, bp);
   }
@@ -5327,8 +5620,14 @@ function describeBlockedSwapAlternatives(itemId, oldItem, isShoeSlot) {
     (isShoeSlot || (oldItem && isShoeCategoryItem(oldItem)) ? isShoeCategoryItem(w) : (oldItem && w.category === oldItem.category))
   );
   if (!sameCat.length) return '';
+  const washing = sameCat.filter(w => isItemUnavailableOnDate(w));
   const blocked = sameCat.filter(w => isItemDisliked(w));
-  if (!blocked.length) return '';
+  if (!blocked.length && !washing.length) return '';
+  if (washing.length > 0 && !blocked.length) {
+    const sampleW = washing[0];
+    const uInfo = getItemUnavailableInfo(sampleW);
+    return `🧺 Found ${washing.length} other ${isShoeSlot ? 'shoe' : 'item'}${washing.length > 1 ? 's' : ''} (e.g. ${sampleW.name}), currently marked Not Available / Washing (${uInfo ? `back ${uInfo.availableLabel}` : '2d pause'}) — check My Wardrobe → Washing.`;
+  }
   const sample = blocked[0];
   const reason = typeof getItemDislikeReason === 'function' ? getItemDislikeReason(sample) : '';
   return `⚠️ Found ${blocked.length} other ${isShoeSlot ? 'shoe' : 'item'}${blocked.length > 1 ? 's' : ''} (e.g. ${sample.name}), blocked by "${reason || 'Dislike / Disabled filter'}" — check My Wardrobe or Style DNA → Dislikes.`;
@@ -5353,9 +5652,9 @@ function dislikeOutfitPieceForToday(itemId, context = 'main') {
     const exRes = swapDislikedExercisePiece(itemId, excludedIds);
     if (exRes.ok) {
       if (exRes.newItem) {
-        toast(`🔄 Swapped ${oldName} → ${exRes.newItem.name} in Morning Exercise`);
+        toast(`👎 Swapped ${oldName} → ${exRes.newItem.name} for today in Morning Exercise (available again tomorrow)`);
       } else {
-        toast(`🔄 Removed ${oldName} from Morning Exercise`);
+        toast(`👎 Removed ${oldName} from Morning Exercise for today (available again tomorrow)`);
       }
     } else {
       const blockedMsg = describeBlockedSwapAlternatives(itemId, oldItem, activeExerciseOutfit?.shoe?.id === itemId);
@@ -5378,17 +5677,98 @@ function dislikeOutfitPieceForToday(itemId, context = 'main') {
       scheduleBackgroundNextDayVerification({ delayMs: 1400 });
     }
     if (res.changedSlots.length >= 3) {
-      toast(`🔄 Removed ${oldName} & built a fresh outfit without it`);
+      toast(`👎 Skipped ${oldName} for today & built a fresh outfit (available again tomorrow)`);
     } else if (res.changedSlots.length > 1) {
-      toast(`🔄 Swapped ${oldName} + ${res.changedSlots[1]} to keep a great combination (rest stayed the same)`);
+      toast(`👎 Swapped ${oldName} + ${res.changedSlots[1]} for today (available again tomorrow)`);
     } else if (newItem) {
-      toast(`🔄 Swapped ${oldName} → ${newItem.name} (kept the rest fixed)`);
+      toast(`👎 Swapped ${oldName} → ${newItem.name} for today (available again tomorrow)`);
     } else {
-      toast(`🔄 Removed ${oldName} from today's look (kept the rest!)`);
+      toast(`👎 Removed ${oldName} from today's look (available again tomorrow)`);
     }
   } else {
     const blockedMsg = describeBlockedSwapAlternatives(itemId, oldItem, matchedSlot === 'shoe');
     toast(blockedMsg || `⚠️ Only 1 item in this category in your wardrobe — add more ${oldItem?.category || 'items'} to swap.`);
+  }
+}
+
+function markOutfitPieceUnavailable(itemId, context = 'main', days = UNAVAILABLE_PAUSE_DAYS) {
+  if (!itemId) return;
+  const oldItem = wardrobe.find(w => w.id === itemId);
+  const oldName = oldItem ? oldItem.name : 'that piece';
+  const unavailInfo = setWardrobeItemUnavailableForDays(itemId, days);
+  const backNote = unavailInfo ? `back ${unavailInfo.availableLabel}` : `paused ${days} days`;
+
+  const todayDisliked = getTodayDislikedIds();
+  const unavailSet = getUnavailableIdSet();
+  const excludedIds = new Set([...todayDisliked, ...unavailSet, itemId]);
+
+  // If this piece was queued in Tomorrow's pre-computed Main or Exercise lock, invalidate so Tomorrow rebuilds without it
+  let invalidatedTomorrow = false;
+  try {
+    const nextMain = typeof getNextDayMainLock === 'function' ? getNextDayMainLock() : safeJSON('wtw_next_day_lock', null);
+    if (nextMain && [nextMain.topId, nextMain.midLayerId, nextMain.outerwearId, nextMain.bottomId, nextMain.shoeId, nextMain.beltId, nextMain.accessoryId].includes(itemId)) {
+      localStorage.removeItem('wtw_next_day_lock');
+      invalidatedTomorrow = true;
+    }
+    const nextEx = typeof getNextDayExerciseLock === 'function' ? getNextDayExerciseLock() : safeJSON('wtw_next_day_exercise_lock', null);
+    if (nextEx && [nextEx.topId, nextEx.secondLayerId, nextEx.bottomId, nextEx.shoeId].includes(itemId)) {
+      localStorage.removeItem('wtw_next_day_exercise_lock');
+      invalidatedTomorrow = true;
+    }
+  } catch {}
+
+  const exSlots = ['top', 'secondLayer', 'bottom', 'shoe'];
+  const inExercise = typeof activeExerciseOutfit === 'object' && activeExerciseOutfit
+    && exSlots.some(s => activeExerciseOutfit[s]?.id === itemId);
+
+  const prevOutfit = (typeof window !== 'undefined' && window.lastRenderedMainOutfit)
+    ? window.lastRenderedMainOutfit
+    : (typeof generateOutfit === 'function' ? generateOutfit() : null);
+  const matchedMainSlot = findDislikedOutfitSlot(prevOutfit, itemId);
+
+  let mainRes = null;
+  let exRes = null;
+
+  // Because a piece in the wash is physically unavailable to wear, swap it out of BOTH Exercise and Main if present in both!
+  if (inExercise && typeof swapDislikedExercisePiece === 'function') {
+    exRes = swapDislikedExercisePiece(itemId, excludedIds);
+  }
+  if (matchedMainSlot) {
+    mainRes = swapDislikedPieceMinimal(matchedMainSlot, prevOutfit, excludedIds, itemId);
+    if (mainRes.ok && mainRes.updated && typeof window !== 'undefined') {
+      window.lastRenderedMainOutfit = mainRes.updated;
+    }
+  }
+
+  renderWardrobe();
+  renderOutfit();
+
+  if (typeof scheduleBackgroundNextDayVerification === 'function') {
+    scheduleBackgroundNextDayVerification({ force: invalidatedTomorrow, delayMs: 900 });
+  }
+
+  if (context === 'wardrobe' && !matchedMainSlot && !inExercise) {
+    toast(`🧺 "${oldName}" marked Not Available for ${days} days (washing · ${backNote})`);
+    return;
+  }
+
+  const primaryRes = context === 'exercise' ? (exRes || mainRes) : (mainRes || exRes);
+  if (primaryRes && primaryRes.ok) {
+    let swappedLabel = '';
+    if (context === 'exercise' && exRes?.ok) {
+      swappedLabel = exRes.newItem ? ` → ${exRes.newItem.name}` : ' (removed)';
+    } else if (mainRes?.ok) {
+      const newMainItem = mainRes.updated && matchedMainSlot !== 'belt'
+        ? mainRes.updated[matchedMainSlot]
+        : mainRes.updated?.beltRec?.beltItem;
+      swappedLabel = newMainItem ? ` → ${newMainItem.name}` : '';
+    } else if (exRes?.ok && exRes.newItem) {
+      swappedLabel = ` → ${exRes.newItem.name}`;
+    }
+    toast(`🧺 "${oldName}" Not Available for ${days} days (${backNote})${swappedLabel ? ` · Swapped${swappedLabel}` : ''}`);
+  } else {
+    const blockedMsg = describeBlockedSwapAlternatives(itemId, oldItem, matchedMainSlot === 'shoe' || activeExerciseOutfit?.shoe?.id === itemId);
+    toast(blockedMsg || `🧺 "${oldName}" marked Not Available (${backNote}), but no alternative ${oldItem?.category || 'item'} is in your wardrobe yet.`);
   }
 }
 
@@ -6552,6 +6932,8 @@ function normalizeRemoteWardrobeItem(raw, scope) {
     aiFitUpdatedAt: typeof raw.aiFitUpdatedAt === 'number' ? raw.aiFitUpdatedAt : null,
     disabled: Boolean(raw.disabled),
     disabledAt: typeof raw.disabledAt === 'number' ? raw.disabledAt : null,
+    unavailableUntil: raw.unavailableUntil ? String(raw.unavailableUntil).slice(0, 10) : null,
+    unavailableMarkedAt: typeof raw.unavailableMarkedAt === 'number' ? raw.unavailableMarkedAt : null,
     formality: raw.formality || 'casual',
     wearCount: raw.wearCount || 0,
     lastWornDate: raw.lastWornDate || null,
@@ -6844,6 +7226,15 @@ function applyRemoteCloudData(data, opts = {}) {
           try { localStorage.setItem('wtw_next_day_exercise_lock', JSON.stringify(data.nextDayExerciseLock)); } catch {}
         }
       }
+    }
+    if (data.unavailableItems && typeof data.unavailableItems === 'object' && typeof mergeUnavailableItemsMaps === 'function') {
+      const unavailClearedAt = Math.max(
+        parseInt(localStorage.getItem('wtw_unavailable_cleared_at') || '0', 10),
+        Number(data.unavailableClearedAt || 0)
+      );
+      if (unavailClearedAt) localStorage.setItem('wtw_unavailable_cleared_at', String(unavailClearedAt));
+      const mergedUnavail = mergeUnavailableItemsMaps(getUnavailableItemsMap(), data.unavailableItems, unavailClearedAt);
+      saveUnavailableItemsMap(mergedUnavail);
     }
     if (typeof promotePreparedNextDayOutfitsIfReady === 'function') {
       promotePreparedNextDayOutfitsIfReady(todayStr);
@@ -7268,6 +7659,8 @@ function sanitizeWardrobeItemForFirestore(item, scope, timestamp) {
     aiFitUpdatedAt: typeof item.aiFitUpdatedAt === 'number' ? item.aiFitUpdatedAt : null,
     disabled: Boolean(item.disabled),
     disabledAt: (item.disabled && typeof item.disabledAt === 'number') ? item.disabledAt : null,
+    unavailableUntil: item.unavailableUntil ? String(item.unavailableUntil).slice(0, 10) : null,
+    unavailableMarkedAt: typeof item.unavailableMarkedAt === 'number' ? item.unavailableMarkedAt : null,
     wearCount: typeof item.wearCount === 'number' ? item.wearCount : 0,
     lastWornDate: item.lastWornDate || null,
     imageTransform: item.imageTransform || null,
@@ -7538,6 +7931,8 @@ async function syncWardrobeItemsToCloud(itemsToSync, { deletedIds = [], onProgre
           nextDayExerciseLock: safeJSON('wtw_next_day_exercise_lock', null),
           wearLog: typeof getWearLog === 'function' ? getWearLog().slice(0, 60) : [],
           wearLogClearedAt: parseInt(localStorage.getItem('wtw_wear_log_cleared_at') || '0', 10),
+          unavailableItems: typeof getUnavailableItemsMap === 'function' ? getUnavailableItemsMap() : {},
+          unavailableClearedAt: parseInt(localStorage.getItem('wtw_unavailable_cleared_at') || '0', 10),
           feedbackLog: getFeedbackLog(),
           feedbackClearedAt: parseInt(localStorage.getItem('wtw_feedback_cleared_at') || '0', 10)
         };
@@ -9293,7 +9688,14 @@ function clearRotationCooldown() {
   } catch {}
   (wardrobe || []).forEach(it => {
     if (it && it.lastWornDate) it.lastWornDate = null;
+    if (it && it.unavailableUntil) {
+      it.unavailableUntil = null;
+      it.unavailableMarkedAt = now;
+    }
   });
+  if (typeof clearAllUnavailableItems === 'function') {
+    clearAllUnavailableItems({ silent: true, skipSync: true });
+  }
   if (typeof activeAIDailyOutfit !== 'undefined') activeAIDailyOutfit = null;
   if (typeof lastAIDailyAttemptKey !== 'undefined') lastAIDailyAttemptKey = null;
   if (typeof activeExerciseOutfit !== 'undefined') activeExerciseOutfit = null;
@@ -10232,6 +10634,376 @@ function quickAddProposedBelt(colorHex, colorName) {
   toast(`🪢 Added "${cleanName}" to My Wardrobe → Accessories!`);
 }
 
+function classifySartorialSockFamily(item) {
+  if (!item) return null;
+  const txt = `${item.colorName || ''} ${item.name || ''} ${item.subType || ''}`.toLowerCase();
+  const hex = item.color || '#374151';
+  const hsl = hexToHSL(hex);
+
+  // 1. Explicit named shades take priority over dark HSL lightness cutoffs (e.g. Midnight Navy #121e38 has l=14.5)
+  if (/\b(midnight\s*navy|dark\s*navy|navy|indigo)\b/.test(txt)) {
+    return { key: 'navy', hex: '#1e293b', colorName: 'Midnight Navy' };
+  }
+  if (/\b(black|jet|onyx|ebony)\b/.test(txt)) {
+    return { key: 'black', hex: '#18181b', colorName: 'Jet Black' };
+  }
+  if (/\b(light\s*wash|chambray|sky\s*blue|powder\s*blue|mid\s*blue|royal\s*blue|cobalt|blue|denim)\b/.test(txt)) {
+    return { key: 'slate-blue', hex: '#334155', colorName: 'Slate Indigo / Navy' };
+  }
+  if (/\b(charcoal|anthracite|dark\s*gr[ae]y|slate\s*gr[ae]y)\b/.test(txt)) {
+    return { key: 'charcoal', hex: '#374151', colorName: 'Charcoal Grey' };
+  }
+  if (/\b(heather\s*gr[ae]y|light\s*gr[ae]y|silver\s*gr[ae]y|medium\s*gr[ae]y|melange|gr[ae]y)\b/.test(txt)) {
+    return { key: 'heather-grey', hex: '#8b949e', colorName: 'Heather Grey' };
+  }
+  if (/\b(crisp\s*white|pure\s*white|white)\b/.test(txt) && !/\boff[- ]white\b/.test(txt)) {
+    return { key: 'white', hex: '#f8fafc', colorName: 'Crisp White' };
+  }
+  if (/\b(ivory|cream|off[- ]white|ecru|oatmeal|stone)\b/.test(txt)) {
+    return { key: 'oatmeal', hex: '#dfd8ca', colorName: 'Off-White / Oatmeal' };
+  }
+  if (/\b(burgundy|oxblood|wine|maroon|merlot|bordeaux)\b/.test(txt)) {
+    return { key: 'burgundy', hex: '#581c28', colorName: 'Deep Burgundy / Oxblood' };
+  }
+  if (/\b(espresso|chocolate|dark\s*brown)\b/.test(txt)) {
+    return { key: 'espresso', hex: '#4a2c18', colorName: 'Espresso Brown' };
+  }
+  if (/\b(cognac|chestnut|amber|tan|camel|saddle|brown|rust|terracotta)\b/.test(txt)) {
+    return { key: 'cognac', hex: '#7a4e2d', colorName: 'Warm Cognac / Brown' };
+  }
+  if (/\b(khaki|beige|sand|taupe|chino|linen)\b/.test(txt)) {
+    return { key: 'taupe', hex: '#9a8b76', colorName: 'Warm Taupe / Khaki' };
+  }
+  if (/\b(olive|sage|army|forest|moss|emerald|green|pine)\b/.test(txt)) {
+    return { key: 'olive', hex: '#4a5d3b', colorName: 'Deep Olive / Moss' };
+  }
+
+  // 2. HSL chromatic & lightness classification when item name has no explicit color word
+  if (hsl.h >= 200 && hsl.h <= 255 && hsl.s >= 22 && hsl.l >= 8 && hsl.l <= 36) {
+    return { key: 'navy', hex: '#1e293b', colorName: 'Midnight Navy' };
+  }
+  if (hsl.l <= 16) {
+    return { key: 'black', hex: '#18181b', colorName: 'Jet Black' };
+  }
+  if (hsl.h >= 195 && hsl.h <= 250 && hsl.s >= 18) {
+    return { key: 'slate-blue', hex: '#334155', colorName: 'Slate Indigo / Navy' };
+  }
+  if (hsl.s <= 16 && hsl.l <= 38) {
+    return { key: 'charcoal', hex: '#374151', colorName: 'Charcoal Grey' };
+  }
+  if (hsl.s <= 16 && hsl.l < 78) {
+    return { key: 'heather-grey', hex: '#8b949e', colorName: 'Heather Grey' };
+  }
+  if (hsl.s <= 18 && hsl.l >= 86) {
+    return { key: 'white', hex: '#f8fafc', colorName: 'Crisp White' };
+  }
+  if (hsl.s <= 30 && hsl.l >= 74) {
+    return { key: 'oatmeal', hex: '#dfd8ca', colorName: 'Off-White / Oatmeal' };
+  }
+  if ((hsl.h >= 335 || hsl.h <= 12) && hsl.s >= 24 && hsl.l <= 45) {
+    return { key: 'burgundy', hex: '#581c28', colorName: 'Deep Burgundy / Oxblood' };
+  }
+  if (hsl.h >= 12 && hsl.h <= 42 && hsl.s >= 18 && hsl.l <= 34) {
+    return { key: 'espresso', hex: '#4a2c18', colorName: 'Espresso Brown' };
+  }
+  if (hsl.h >= 14 && hsl.h <= 44 && hsl.s >= 22 && hsl.l <= 64) {
+    return { key: 'cognac', hex: '#7a4e2d', colorName: 'Warm Cognac / Brown' };
+  }
+  if (hsl.h >= 24 && hsl.h <= 56 && hsl.s >= 12 && hsl.l < 80) {
+    return { key: 'taupe', hex: '#9a8b76', colorName: 'Warm Taupe / Khaki' };
+  }
+  if (hsl.h >= 65 && hsl.h <= 165 && hsl.s >= 14) {
+    return { key: 'olive', hex: '#4a5d3b', colorName: 'Deep Olive / Moss' };
+  }
+  if (hsl.l <= 32) return { key: 'charcoal', hex: '#374151', colorName: 'Charcoal Grey' };
+  if (hsl.l >= 74) return { key: 'oatmeal', hex: '#dfd8ca', colorName: 'Off-White / Oatmeal' };
+  return { key: 'heather-grey', hex: '#8b949e', colorName: 'Heather Grey' };
+}
+
+// Evaluates 1st and 2nd sock colour options AT THE END once all other pieces in the outfit are selected
+function proposeSocksForOutfit(outfitOrSpec, opts = {}) {
+  if (!outfitOrSpec) return null;
+  const context = opts.context || (outfitOrSpec.morningTemp !== undefined && !outfitOrSpec.beltRec ? 'exercise' : 'main');
+  const top = outfitOrSpec.top || null;
+  const midLayer = outfitOrSpec.midLayer || outfitOrSpec.secondLayer || null;
+  const outerwear = outfitOrSpec.outerwear || null;
+  const bottom = outfitOrSpec.bottom || null;
+  const shoe = outfitOrSpec.shoe || null;
+  const beltItem = outfitOrSpec.beltRec?.beltItem || null;
+
+  if (!bottom && !shoe) return null;
+
+  if (shoe && typeof isOpenToeOrSandalShoe === 'function' && isOpenToeOrSandalShoe(shoe)) {
+    return {
+      status: 'none',
+      cutLabel: 'Barefoot / Open-Toe',
+      summaryNote: `No socks needed with open-toe ${shoe.name || 'footwear'}`,
+      first: null,
+      second: null
+    };
+  }
+
+  const tempC = typeof opts.tempC === 'number'
+    ? opts.tempC
+    : (typeof outfitOrSpec.morningTemp === 'number'
+        ? outfitOrSpec.morningTemp
+        : (weather && typeof weather.temp === 'number' ? weather.temp : 19));
+  const formality = String(opts.formality || outfitOrSpec.formality || (typeof getDayFormality === 'function' ? getDayFormality() : 'casual')).toLowerCase();
+
+  const botFam = classifySartorialSockFamily(bottom) || { key: 'navy', hex: '#1e293b', colorName: 'Midnight Navy' };
+  const shoeFam = classifySartorialSockFamily(shoe) || { key: 'charcoal', hex: '#374151', colorName: 'Charcoal Grey' };
+  const topFam = classifySartorialSockFamily(top);
+  const midFam = classifySartorialSockFamily(midLayer);
+  const outerFam = classifySartorialSockFamily(outerwear);
+  const beltFam = beltItem ? classifySartorialSockFamily(beltItem) : (outfitOrSpec.beltRec?.proposedHex ? classifySartorialSockFamily({ color: outfitOrSpec.beltRec.proposedHex, name: outfitOrSpec.beltRec.proposedColorName || '' }) : null);
+
+  const shoeSub = `${shoe?.subType || ''} ${shoe?.name || ''}`.toLowerCase();
+  const botSub = `${bottom?.subType || ''} ${bottom?.name || ''}`.toLowerCase();
+  const isLoaferOrLowCut = /\b(loafer|boat shoe|driving|moccasin|espadrille|ballet|flat|pump|mule)\b/.test(shoeSub);
+  const isSneaker = /\b(sneaker|trainer|runner|running|tennis|athletic|canvas|plimsoll)\b/.test(shoeSub);
+  const isShortsOrSkirt = Boolean(
+    (typeof isShortsBottom === 'function' && isShortsBottom(bottom))
+    || (typeof getItemLength === 'function' && getItemLength(bottom) === 'shorts')
+    || /\b(shorts?|skirt|skort|culotte)\b/.test(botSub)
+  );
+  const isDressy = ['formal', 'business-formal', 'black-tie', 'cocktail', 'business-casual'].includes(formality);
+
+  const pickDistinctPair = (candidates) => {
+    const sorted = [...candidates].sort((a, b) => b.score - a.score);
+    const first = sorted[0];
+    if (!first) return [null, null];
+    const second = sorted.find(c =>
+      c.key !== first.key &&
+      c.colorName.toLowerCase() !== first.colorName.toLowerCase() &&
+      colorDistanceHSL(c.hex, first.hex) >= 16
+    ) || sorted.find(c => c.key !== first.key) || {
+      key: first.key === 'black' ? 'charcoal' : 'black',
+      hex: first.key === 'black' ? '#374151' : '#18181b',
+      colorName: first.key === 'black' ? 'Charcoal Grey' : 'Jet Black',
+      cutLabel: first.cutLabel,
+      reason: 'Versatile dark neutral backup'
+    };
+    return [first, second];
+  };
+
+  // ===== CASE 1: MORNING EXERCISE / WORKOUT OUTFIT =====
+  if (context === 'exercise') {
+    const exCut = tempC < 13 ? 'Performance Crew' : 'Athletic Ankle / Quarter';
+    const pool = [];
+    const pushEx = (key, hex, colorName, score, reason) => {
+      const existing = pool.find(p => p.key === key);
+      if (existing) {
+        if (score > existing.score) { existing.score = score; existing.reason = reason; }
+      } else {
+        pool.push({ key, hex, colorName, cutLabel: exCut, score, reason });
+      }
+    };
+
+    if (shoeFam.key === 'white' || shoeFam.key === 'oatmeal') {
+      pushEx('white', '#f8fafc', 'Crisp White', 96, `Matches your ${shoe?.name || 'light trainers'} for a clean athletic look`);
+    } else {
+      pushEx('white', '#f8fafc', 'Crisp White', 72, 'Classic sporty contrast sock for morning workouts');
+    }
+
+    if (botFam.key === 'black' || shoeFam.key === 'black') {
+      const matchTarget = botFam.key === 'black' && shoeFam.key === 'black'
+        ? `${bottom?.name || 'shorts'} & ${shoe?.name || 'trainers'}`
+        : (botFam.key === 'black' ? (bottom?.name || 'black workout bottoms') : (shoe?.name || 'dark trainers'));
+      pushEx('black', '#18181b', 'Jet Black', 94, `Anchors your ${matchTarget} and stays practical for training`);
+    } else {
+      pushEx('black', '#18181b', 'Jet Black', 74, 'Sleek, low-maintenance performance neutral');
+    }
+
+    if (shoeFam.key === 'heather-grey' || shoeFam.key === 'charcoal' || topFam?.key === 'heather-grey') {
+      const greyWhy = (shoeFam.key === 'heather-grey' || shoeFam.key === 'charcoal')
+        ? `Blends directly into your ${shoe?.name || 'grey sneakers'} for a streamlined profile`
+        : `Echoes your ${top?.name || 'grey workout top'} cleanly`;
+      pushEx('heather-grey', '#9ca3af', 'Heather Grey', 90, greyWhy);
+    } else {
+      pushEx('heather-grey', '#9ca3af', 'Heather Grey', 70, 'Soft neutral athletic bridge between shorts and trainers');
+    }
+
+    if (topFam?.key === 'navy' || botFam.key === 'navy' || topFam?.key === 'slate-blue') {
+      const navTarget = botFam.key === 'navy' ? (bottom?.name || 'navy bottoms') : (top?.name || 'navy workout top');
+      const navScore = botFam.key === 'black' ? 82 : 88;
+      pushEx('navy', '#1e3a5f', 'Midnight Navy', navScore, `Coordinates with your ${navTarget}`);
+    }
+
+    const [first, second] = pickDistinctPair(pool);
+    return {
+      status: 'suggested',
+      cutLabel: exCut,
+      summaryNote: `Selected after workout top, ${isShortsOrSkirt ? 'shorts' : 'pants'} & shoes`,
+      first,
+      second
+    };
+  }
+
+  // ===== CASE 2: SHORTS OR SKIRT IN MAIN OUTFIT =====
+  if (isShortsOrSkirt) {
+    const warmCut = isLoaferOrLowCut
+      ? 'Invisible No-Show Liner'
+      : (tempC >= 22 ? 'No-Show / Low Ankle' : 'Ribbed Ankle / Low Crew');
+    const pool = [];
+    const pushShort = (key, hex, colorName, cutOverride, score, reason) => {
+      const existing = pool.find(p => p.key === key);
+      if (!existing || score > existing.score) {
+        const entry = { key, hex, colorName, cutLabel: cutOverride || warmCut, score, reason };
+        if (existing) Object.assign(existing, entry);
+        else pool.push(entry);
+      }
+    };
+
+    if (isLoaferOrLowCut) {
+      pushShort('no-show-nude', '#d6ccc2', 'Sand / Skin-Tone No-Show', 'Invisible Liner', 98, `Stays hidden inside ${shoe?.name || 'loafers'} for a clean ankle line with shorts`);
+      pushShort(shoeFam.key, shoeFam.hex, `${shoeFam.colorName} Liner`, 'Invisible Liner', 88, `Matches the interior of your ${shoe?.name || 'shoes'} so liner edges never flash`);
+    } else if (shoeFam.key === 'white' || shoeFam.key === 'oatmeal') {
+      pushShort('white', '#f8fafc', 'Crisp White / Ivory', warmCut, 96, `Flows cleanly into your ${shoe?.name || 'white sneakers'} without breaking the ankle`);
+      if (topFam && !['white', 'oatmeal'].includes(topFam.key)) {
+        pushShort(topFam.key, topFam.hex, topFam.colorName, 'Low Ankle / No-Show', 84, `Subtle echo of your ${top?.name || 'top'}`);
+      }
+      pushShort('heather-grey', '#9ca3af', 'Heather Grey', warmCut, 82, 'Soft casual contrast with light sneakers and shorts');
+    } else if (shoeFam.key === 'heather-grey' || shoeFam.key === 'charcoal') {
+      pushShort('heather-grey', '#9ca3af', 'Heather Grey', warmCut, 94, `Matches your ${shoe?.name || 'grey sneakers'} seamlessly`);
+      pushShort('white', '#f8fafc', 'Crisp Off-White', warmCut, 86, 'Fresh casual ankle contrast for warm-weather sneakers');
+    } else {
+      pushShort(shoeFam.key, shoeFam.hex, shoeFam.colorName, warmCut, 94, `Matches your ${shoe?.name || 'footwear'} cleanly`);
+      pushShort('white', '#f5f5f4', 'Crisp Off-White', warmCut, 83, 'Relaxed sporty contrast option with casual shorts');
+    }
+    pushShort(botFam.key, botFam.hex, botFam.colorName, warmCut, 78, `Tonal match with your ${bottom?.name || 'shorts'}`);
+
+    const [first, second] = pickDistinctPair(pool);
+    return {
+      status: 'suggested',
+      cutLabel: warmCut,
+      summaryNote: `Picked last to balance bare leg, ${bottom?.name || 'bottoms'} & ${shoe?.name || 'shoes'}`,
+      first,
+      second
+    };
+  }
+
+  // ===== CASE 3: FULL-LENGTH BOTTOMS (JEANS, CHINOS, TROUSERS, DRESS PANTS) =====
+  const mainCut = isDressy
+    ? 'Fine Ribbed Dress Crew'
+    : (isLoaferOrLowCut && tempC >= 22
+        ? 'Fine Cotton Crew (or No-Show)'
+        : (tempC < 12 ? 'Merino Ribbed Crew' : (formality === 'smart-casual' ? 'Fine Combed Cotton Crew' : 'Cotton Crew')));
+
+  // 1st Option: Classic trouser-extension rule (matches bottom family for an unbroken leg line)
+  const firstOptionByBottom = {
+    'navy':         { key: 'navy',         hex: '#1e293b', colorName: 'Midnight Navy' },
+    'slate-blue':   { key: 'navy',         hex: '#263850', colorName: 'Deep Indigo / Navy' },
+    'black':        { key: 'black',        hex: '#18181b', colorName: 'Jet Black' },
+    'charcoal':     { key: 'charcoal',     hex: '#374151', colorName: 'Charcoal Grey' },
+    'heather-grey': { key: 'charcoal',     hex: '#64748b', colorName: 'Slate / Medium Grey' },
+    'taupe':        { key: 'taupe',        hex: '#9a8b76', colorName: 'Warm Taupe / Khaki' },
+    'oatmeal':      { key: 'oatmeal',      hex: '#d6ccc2', colorName: 'Warm Oatmeal / Stone' },
+    'white':        { key: 'oatmeal',      hex: '#e5dec9', colorName: 'Cream / Warm Stone' },
+    'espresso':     { key: 'espresso',     hex: '#4a2c18', colorName: 'Espresso Brown' },
+    'cognac':       { key: 'espresso',     hex: '#5c3a21', colorName: 'Warm Tobacco Brown' },
+    'olive':        { key: 'olive',        hex: '#4a5d3b', colorName: 'Deep Olive' },
+    'burgundy':     { key: 'burgundy',     hex: '#581c28', colorName: 'Deep Burgundy' }
+  };
+
+  const baseFirst = firstOptionByBottom[botFam.key] || { key: botFam.key, hex: botFam.hex, colorName: botFam.colorName };
+  const first = {
+    ...baseFirst,
+    cutLabel: mainCut,
+    score: 100,
+    reason: `Matches your ${bottom?.name || 'bottoms'} for a seamless, unbroken leg line into your ${shoe?.name || 'shoes'}`
+  };
+
+  // 2nd Option: Score complementary outfit-bridge candidates using Top, Mid-Layer, Outerwear, Shoe & Belt!
+  const secondPool = [];
+  const addSecondCandidate = (spec, deltaScore, reasonText) => {
+    if (!spec || !spec.key) return;
+    const existing = secondPool.find(c => c.key === spec.key);
+    if (existing) {
+      existing.score += deltaScore;
+      if (deltaScore >= 24 && reasonText && !existing.reason.includes(reasonText)) {
+        existing.reason = `${existing.reason} & ${reasonText.charAt(0).toLowerCase()}${reasonText.slice(1)}`;
+      }
+    } else {
+      secondPool.push({
+        key: spec.key,
+        hex: spec.hex,
+        colorName: spec.colorName,
+        cutLabel: mainCut,
+        score: 50 + deltaScore,
+        reason: reasonText
+      });
+    }
+  };
+
+  // A. Shoe bridge (very strong when shoe differs from bottom)
+  if (shoeFam.key === 'white' && isDressy) {
+    // Avoid gym-white socks with dress pants; use charcoal/stone instead
+    addSecondCandidate({ key: 'charcoal', hex: '#374151', colorName: 'Charcoal Grey' }, 28, `Refined neutral bridge with ${shoe?.name || 'footwear'}`);
+  } else if (shoeFam.key === 'white') {
+    addSecondCandidate({ key: 'oatmeal', hex: '#f1efe9', colorName: 'Crisp Off-White / Ivory' }, isSneaker ? 34 : 20, `Bridges cleanly into your ${shoe?.name || 'white sneakers'} for a relaxed casual vibe`);
+  } else {
+    addSecondCandidate(shoeFam, 36, `Bridges seamlessly into your ${shoe?.name || 'footwear'}`);
+  }
+
+  // B. Upper-body "sandwich" tie-in (Top / Mid-Layer / Outerwear)
+  const upperPieces = [
+    { item: midLayer, fam: midFam, weight: 34 },
+    { item: top, fam: topFam, weight: 32 },
+    { item: outerwear, fam: outerFam, weight: 22 }
+  ].filter(u => u.item && u.fam);
+
+  upperPieces.forEach(({ item, fam, weight }) => {
+    if (fam.key === 'white') {
+      if (!isDressy && isSneaker) {
+        addSecondCandidate({ key: 'oatmeal', hex: '#f1efe9', colorName: 'Crisp Off-White / Ivory' }, 22, `Echoes your ${item.name || 'white top'}`);
+      } else {
+        addSecondCandidate({ key: 'heather-grey', hex: '#8b949e', colorName: 'Heather Grey' }, 20, `Soft neutral transition below your ${item.name || 'light top'}`);
+      }
+    } else {
+      addSecondCandidate(fam, weight, `Echoes your ${item.name || 'upper layer'} to tie the whole outfit together`);
+    }
+  });
+
+  // C. Belt coordination bonus (when leather belt + leather shoe share warm brown/black/burgundy family)
+  if (beltFam && !['white', 'oatmeal'].includes(beltFam.key)) {
+    addSecondCandidate(beltFam, 16, `Coordinates with your ${beltItem ? beltItem.name : (outfitOrSpec.beltRec?.proposedColorName || 'belt')}`);
+  }
+
+  // D. Classic sartorial fallbacks so monochrome outfits always get a sharp, distinct 2nd option
+  if (['navy', 'slate-blue', 'black', 'charcoal'].includes(first.key)) {
+    addSecondCandidate({ key: 'charcoal', hex: '#374151', colorName: 'Charcoal Grey' }, 18, 'Versatile dark tailored neutral that pairs effortlessly with navy & black');
+    addSecondCandidate({ key: 'heather-grey', hex: '#8b949e', colorName: 'Heather Grey' }, isDressy ? 12 : 20, 'Clean mid-tone grey bridge between dark bottoms and casual footwear');
+    if (isDressy || formality === 'smart-casual' || shoeFam.key === 'espresso' || shoeFam.key === 'cognac' || shoeFam.key === 'black') {
+      addSecondCandidate({ key: 'burgundy', hex: '#581c28', colorName: 'Deep Burgundy / Oxblood' }, isDressy ? 24 : 16, 'Classic menswear/atelier accent shade with navy, charcoal & dark leather');
+    }
+    addSecondCandidate({ key: 'navy', hex: '#1e293b', colorName: 'Midnight Navy' }, 17, 'Refined dark tonal alternative');
+  } else {
+    addSecondCandidate({ key: 'navy', hex: '#1e293b', colorName: 'Midnight Navy' }, 18, 'Crisp dark contrast anchor');
+    addSecondCandidate({ key: 'espresso', hex: '#4a2c18', colorName: 'Espresso Brown' }, 19, 'Warm earth-toned leather & trouser complement');
+    addSecondCandidate({ key: 'heather-grey', hex: '#8b949e', colorName: 'Heather Grey' }, 16, 'Easy neutral bridge');
+  }
+
+  const sortedSeconds = [...secondPool].sort((a, b) => b.score - a.score);
+  const second = sortedSeconds.find(c =>
+    c.key !== first.key &&
+    c.colorName.toLowerCase() !== first.colorName.toLowerCase() &&
+    colorDistanceHSL(c.hex, first.hex) >= 16
+  ) || sortedSeconds.find(c => c.key !== first.key) || {
+    key: first.key === 'black' ? 'charcoal' : 'black',
+    hex: first.key === 'black' ? '#374151' : '#18181b',
+    colorName: first.key === 'black' ? 'Charcoal Grey' : 'Jet Black',
+    cutLabel: mainCut,
+    reason: 'Versatile dark neutral backup'
+  };
+  return {
+    status: 'suggested',
+    cutLabel: mainCut,
+    summaryNote: `Final touch chosen after ${[top?.subType || 'Top', bottom?.subType || 'Bottoms', shoe?.subType || 'Shoes'].join(' + ')}`,
+    first,
+    second
+  };
+}
+
 function buildProposedMidLayerFallback(top, bottom, outer, blueprint) {
   const gender = userProfile.styleGender || 'male';
   const topHSL = hexToHSL(top ? top.color : '#f5f5f5');
@@ -10895,6 +11667,11 @@ function buildDailyOutfitCandidatePools(options = {}) {
   const allowShortsInMain = areShortsAllowedToday(targetFormality, targetDate);
   const allowSandalsInMain = areSandalsAllowedToday(targetFormality, targetDate);
   const todaySkippedIds = (!previewOnly && typeof getTodayDislikedIds === 'function') ? getTodayDislikedIds() : new Set();
+  const dateUnavailIds = typeof getUnavailableIdSet === 'function' ? getUnavailableIdSet(refDateKey) : new Set();
+  const excludeUnavailGracefully = (arr) => {
+    const avail = arr.filter(it => !dateUnavailIds.has(it.id));
+    return avail.length > 0 ? avail : arr;
+  };
 
   // Helper: apply 7-day cooldown & hard never-yesterday filter across progressive valid suitability tiers
   const selectWithCooldownTiers = (tiers) => {
@@ -10920,7 +11697,7 @@ function buildDailyOutfitCandidatePools(options = {}) {
   };
 
   const filterCat = (items, opts = {}) => {
-    const allowedAll = items.filter(it => !isItemDisliked(it));
+    const allowedAll = excludeUnavailGracefully(items.filter(it => !isItemDisliked(it)));
     const allowedToday = allowedAll.filter(it => !todaySkippedIds.has(it.id) && !avoidSet.has(it.id));
     const allowedNoSkip = allowedAll.filter(it => !todaySkippedIds.has(it.id));
     const allowed = allowedToday.length > 0 ? allowedToday : (allowedNoSkip.length > 0 ? allowedNoSkip : allowedAll);
@@ -10949,7 +11726,7 @@ function buildDailyOutfitCandidatePools(options = {}) {
   const shoes = filterCat(byCategory.shoes);
   const allShoesAllowed = filterCat(byCategory.shoes, { skipWeatherFormality: true });
 
-  const allowedTopsRaw = byCategory.tops.filter(it => !isItemDisliked(it) && !isSwimwearItem(it));
+  const allowedTopsRaw = excludeUnavailGracefully(byCategory.tops.filter(it => !isItemDisliked(it) && !isSwimwearItem(it)));
   const allowedTopsDay = allowedTopsRaw.filter(it =>
     !todaySkippedIds.has(it.id) && !avoidSet.has(it.id) &&
     (allowGymInMain || !isGymOrLoungeItem(it)) &&
@@ -10969,12 +11746,12 @@ function buildDailyOutfitCandidatePools(options = {}) {
     : (fallbackBaseTops.length > 0 ? fallbackBaseTops
     : (anyBaseTops.length > 0 ? anyBaseTops : topsFiltered));
 
-  const rawOuterwearAll = byCategory.outerwear.filter(it => !isItemDisliked(it) && !todaySkippedIds.has(it.id) && !avoidSet.has(it.id));
+  const rawOuterwearAll = byCategory.outerwear.filter(it => !isItemDisliked(it) && !dateUnavailIds.has(it.id) && !todaySkippedIds.has(it.id) && !avoidSet.has(it.id));
   const rawOuterwearNonGym = allowGymInMain
     ? rawOuterwearAll
     : rawOuterwearAll.filter(it => !isGymOrLoungeItem(it) && !isWorkDisallowedItem(it, targetFormality));
-  const rawOuterwearFallback = byCategory.outerwear.filter(it => !isItemDisliked(it) && !todaySkippedIds.has(it.id) && (allowGymInMain || (!isGymOrLoungeItem(it) && !isWorkDisallowedItem(it, targetFormality))));
-  const rawOuterwear = rawOuterwearNonGym.length > 0 ? rawOuterwearNonGym : (rawOuterwearFallback.length > 0 ? rawOuterwearFallback : byCategory.outerwear.filter(it => !isItemDisliked(it)));
+  const rawOuterwearFallback = byCategory.outerwear.filter(it => !isItemDisliked(it) && !dateUnavailIds.has(it.id) && !todaySkippedIds.has(it.id) && (allowGymInMain || (!isGymOrLoungeItem(it) && !isWorkDisallowedItem(it, targetFormality))));
+  const rawOuterwear = rawOuterwearNonGym.length > 0 ? rawOuterwearNonGym : (rawOuterwearFallback.length > 0 ? rawOuterwearFallback : byCategory.outerwear.filter(it => !isItemDisliked(it) && !dateUnavailIds.has(it.id)));
 
   const rawMidCandidatesAll = [
     ...allowedTops.filter(isMidLayerCandidate),
@@ -10993,9 +11770,11 @@ function buildDailyOutfitCandidatePools(options = {}) {
   const formOuter = rawOuterShellsAll.filter(it => formalityMatch(it.formality, targetFormality));
   const outerShells = selectWithCooldownTiers([suitableOuter, wxOuter, formOuter, rawOuterShellsAll]);
 
-  const allEligibleBelts = byCategory.accessories.filter(a => isBeltItem(a) && !isItemDisliked(a) && !todaySkippedIds.has(a.id));
+  const allEligibleBelts = byCategory.accessories.filter(a => isBeltItem(a) && !isItemDisliked(a) && !dateUnavailIds.has(a.id) && !todaySkippedIds.has(a.id));
   const belts = filterByRotationCooldown(allEligibleBelts, cooldownInfo);
-  const nonBeltAccessories = filterCat(byCategory.accessories.filter(a => !isBeltItem(a)));
+  const nonBeltAccessories = byCategory.accessories.filter(a => !isBeltItem(a) && !isItemDisliked(a) && !dateUnavailIds.has(a.id)).length > 0
+    ? filterCat(byCategory.accessories.filter(a => !isBeltItem(a) && !dateUnavailIds.has(a.id)))
+    : [];
 
   return {
     byCategory,
@@ -11649,9 +12428,15 @@ function hydrateDailyMainLock(lock, ctx) {
   const shoe = findById(lock.shoeId);
   if (!top || !bottom || !shoe) return null;
   if (isItemDisliked(top) || isItemDisliked(bottom) || isItemDisliked(shoe)) return null;
-  const midLayer = findById(lock.midLayerId);
-  const outerwear = findById(lock.outerwearId);
-  const accessory = findById(lock.accessoryId);
+  if (isItemUnavailableOnDate(top, todayStr) && wardrobe.some(w => w.id !== top.id && w.category === 'tops' && !isItemDisliked(w) && !isItemUnavailableOnDate(w, todayStr))) return null;
+  if (isItemUnavailableOnDate(bottom, todayStr) && wardrobe.some(w => w.id !== bottom.id && w.category === 'bottoms' && !isItemDisliked(w) && !isItemUnavailableOnDate(w, todayStr))) return null;
+  if (isItemUnavailableOnDate(shoe, todayStr) && wardrobe.some(w => w.id !== shoe.id && isShoeCategoryItem(w) && !isItemDisliked(w) && !isItemUnavailableOnDate(w, todayStr))) return null;
+  const rawMidLayer = findById(lock.midLayerId);
+  const rawOuterwear = findById(lock.outerwearId);
+  const rawAccessory = findById(lock.accessoryId);
+  const midLayer = (rawMidLayer && isItemUnavailableOnDate(rawMidLayer, todayStr)) ? null : rawMidLayer;
+  const outerwear = (rawOuterwear && isItemUnavailableOnDate(rawOuterwear, todayStr)) ? null : rawOuterwear;
+  const accessory = (rawAccessory && isItemUnavailableOnDate(rawAccessory, todayStr)) ? null : rawAccessory;
   if ((midLayer && isItemDisliked(midLayer)) || (outerwear && isItemDisliked(outerwear))) return null;
 
   const targetF = String(ctx.targetFormality || 'casual').toLowerCase();
@@ -11747,7 +12532,9 @@ async function syncDailyOutfitsToCloud() {
       nextDayMainLock: safeJSON('wtw_next_day_lock', null),
       nextDayExerciseLock: safeJSON('wtw_next_day_exercise_lock', null),
       wearLog: typeof getWearLog === 'function' ? getWearLog().slice(0, 60) : [],
-      wearLogClearedAt: parseInt(localStorage.getItem('wtw_wear_log_cleared_at') || '0', 10)
+      wearLogClearedAt: parseInt(localStorage.getItem('wtw_wear_log_cleared_at') || '0', 10),
+      unavailableItems: typeof getUnavailableItemsMap === 'function' ? getUnavailableItemsMap() : {},
+      unavailableClearedAt: parseInt(localStorage.getItem('wtw_unavailable_cleared_at') || '0', 10)
     }, { merge: true });
     localStorage.setItem('wtw_cloud_updated_at', String(now));
   } catch (err) {
@@ -12061,9 +12848,16 @@ function renderOutfitItem(item, label, stepBadge, outfitContext = 'main') {
                   onclick="openEditModal('${safeId}')">
             📷 Add Photo
           </button>` : ''}
+        ${item.id ? `
+          <button type="button" class="btn btn-secondary btn-sm"
+                  style="padding:3px 8px; font-size:0.68rem; color:#0369a1; border-color:#bae6fd; background:#f0f9ff;"
+                  title="Being washed / not available — swaps ${escapeHtml(item.name || item.subType)} and pauses suggestions for 2 days (today &amp; tomorrow)"
+                  onclick="markOutfitPieceUnavailable('${safeId}', '${outfitContext === 'exercise' ? 'exercise' : 'main'}')">
+            🧺 Not Available
+          </button>` : ''}
         <button type="button" class="btn btn-secondary btn-sm"
                 style="padding:3px 8px; font-size:0.68rem; color:#b91c1c; border-color:#fecaca; background:#fff5f5;"
-                title="Not feeling ${escapeHtml(item.name || item.subType)} right now — swap just this piece (keeps the rest)"
+                title="Not my preferred combination today — swaps just ${escapeHtml(item.name || item.subType)} for today (available again tomorrow)"
                 onclick="dislikeOutfitPieceForToday('${safeId}', '${outfitContext === 'exercise' ? 'exercise' : 'main'}')">
           👎 Dislike
         </button>
@@ -12139,9 +12933,22 @@ function renderBeltOutfitRow(beltRec, stepBadge) {
             Belt · ${escapeHtml(getFormalityDisplayLabel(belt.formality))} · <span style="color:var(--text-secondary);">${safeNote}</span>
           </div>
         </div>
-        <div style="display:flex; align-items:center; gap:6px;">
+        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; justify-content:flex-end;">
           ${!hasRealPhoto && belt.id ? `
             <button type="button" class="btn btn-secondary btn-sm" style="padding:3px 8px; font-size:0.68rem;" onclick="openEditModal('${safeBeltId}')">📷 Add Photo</button>` : ''}
+          ${belt.id ? `
+            <button type="button" class="btn btn-secondary btn-sm"
+                    style="padding:3px 8px; font-size:0.68rem; color:#0369a1; border-color:#bae6fd; background:#f0f9ff;"
+                    title="Not available — pauses ${escapeHtml(belt.name)} for 2 days (today &amp; tomorrow)"
+                    onclick="markOutfitPieceUnavailable('${safeBeltId}', 'main')">
+              🧺 Not Available
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm"
+                    style="padding:3px 8px; font-size:0.68rem; color:#b91c1c; border-color:#fecaca; background:#fff5f5;"
+                    title="Not my preferred belt today — swap for today (available again tomorrow)"
+                    onclick="dislikeOutfitPieceForToday('${safeBeltId}', 'main')">
+              👎 Dislike
+            </button>` : ''}
           <span class="item-emoji" title="${escapeHtml(belt.name)}">${buildGarmentMiniIconSvg(belt)}</span>
         </div>
       </div>`;
@@ -12178,6 +12985,97 @@ function renderBeltOutfitRow(beltRec, stepBadge) {
         </div>
       </div>
       <span class="item-emoji" title="${safeName} Belt">${buildGarmentMiniIconSvg({ subType: 'Belt', category: 'accessories', color: safeHex })}</span>
+    </div>`;
+}
+
+function renderSocksOutfitRow(socksRec, stepBadge, outfitContext = 'main') {
+  if (!socksRec) return '';
+  if (socksRec.status === 'none') {
+    return `
+      <div class="outfit-item" style="border-left:4px solid rgba(148,163,184,0.45);">
+        <div class="item-info">
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:2px;">
+            ${stepBadge ? `<span class="outfit-step-pill">${stepBadge}</span>` : ''}
+            <span style="font-size:0.72rem; color:var(--primary-dark); font-weight:700; text-transform:uppercase; letter-spacing:0.4px;">
+              Feet · Socks Suggestion 🧦
+            </span>
+          </div>
+          <div class="item-name">Barefoot / No Socks Needed</div>
+          <div class="item-meta">${escapeHtml(socksRec.summaryNote || 'Open-toe footwear')}</div>
+        </div>
+      </div>`;
+  }
+
+  const first = socksRec.first;
+  const second = socksRec.second;
+  if (!first) return '';
+
+  const fHex = escapeHtml(first.hex || '#1e293b');
+  const fName = escapeHtml(first.colorName || 'Midnight Navy');
+  const fCut = escapeHtml(first.cutLabel || socksRec.cutLabel || 'Cotton Crew');
+  const fReason = escapeHtml(first.reason || '');
+
+  const sHex = second ? escapeHtml(second.hex || '#8b949e') : '';
+  const sName = second ? escapeHtml(second.colorName || 'Heather Grey') : '';
+  const sCut = second ? escapeHtml(second.cutLabel || socksRec.cutLabel || 'Cotton Crew') : '';
+  const sReason = second ? escapeHtml(second.reason || '') : '';
+
+  const socksPairPhoto = buildGarmentStudioSvgDataUrl({
+    name: `${first.colorName || '1st'} & ${second?.colorName || '2nd'} Socks`,
+    subType: 'SocksPair',
+    category: 'accessories',
+    color: first.hex || '#1e293b',
+    secondaryColor: second ? second.hex : ''
+  });
+  const safeLightboxTitle = `${fName}${sName ? ` (1st) · ${sName} (2nd)` : ''} Socks`.replace(/'/g, "\\'");
+
+  return `
+    <div class="outfit-item" style="border-left:4px solid ${fHex}; align-items:flex-start;">
+      <div class="item-visual-wrap" onclick="openPhotoLightbox(buildGarmentStudioSvgDataUrl({name:'${safeLightboxTitle}',subType:'SocksPair',category:'accessories',color:'${fHex}',secondaryColor:'${sHex}'}), '${safeLightboxTitle}')" title="Tap to zoom 1st &amp; 2nd sock colour preview">
+        <img class="item-photo" src="${socksPairPhoto}" alt="${fName} &amp; ${sName} Socks">
+        <span class="photo-source-tag">🧦 Socks</span>
+        <div class="mini-dots-row">
+          <span class="mini-dot" style="background:${fHex}" title="1st Option: ${fName}"></span>
+          ${second ? `<span class="mini-dot" style="background:${sHex}" title="2nd Option: ${sName}"></span>` : ''}
+        </div>
+      </div>
+      <div class="item-info" style="min-width:0;">
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:4px;">
+          ${stepBadge ? `<span class="outfit-step-pill">${stepBadge}</span>` : ''}
+          <span style="font-size:0.72rem; color:var(--primary-dark); font-weight:800; text-transform:uppercase; letter-spacing:0.4px;">
+            ${outfitContext === 'exercise' ? 'Workout Socks Colour · 1st &amp; 2nd Option 🧦' : 'Final Touch · Socks Colour Suggestion (1st &amp; 2nd Option) 🧦'}
+          </span>
+          ${socksRec.summaryNote ? `<span style="font-size:0.69rem; color:var(--text-secondary);">· ${escapeHtml(socksRec.summaryNote)}</span>` : ''}
+        </div>
+        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(215px, 1fr)); gap:8px; margin-top:4px;">
+          <div style="padding:8px 10px; border-radius:10px; background:rgba(0,229,192,0.08); border:1px solid rgba(0,229,192,0.34); display:flex; align-items:flex-start; gap:9px;">
+            <span style="width:26px; height:26px; border-radius:50%; background:${fHex}; border:2px solid rgba(255,255,255,0.85); box-shadow:0 2px 6px rgba(0,0,0,0.35); flex-shrink:0; margin-top:2px;" title="1st Option: ${fName} (${fHex})"></span>
+            <div style="min-width:0; flex:1;">
+              <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                <span style="font-size:0.66rem; font-weight:800; padding:1px 6px; border-radius:999px; background:rgba(0,229,192,0.2); color:#00e5c0; letter-spacing:0.3px;">1ST OPTION</span>
+                <span style="font-size:0.86rem; font-weight:700; color:var(--text);">${fName}</span>
+              </div>
+              <div style="font-size:0.71rem; color:var(--text-secondary); margin-top:2px;">
+                <strong style="color:var(--text); font-weight:600;">${fCut}</strong>${fReason ? ` · ${fReason}` : ''}
+              </div>
+            </div>
+          </div>
+          ${second ? `
+          <div style="padding:8px 10px; border-radius:10px; background:rgba(15,23,42,0.38); border:1px solid rgba(148,163,184,0.28); display:flex; align-items:flex-start; gap:9px;">
+            <span style="width:26px; height:26px; border-radius:50%; background:${sHex}; border:2px solid rgba(255,255,255,0.75); box-shadow:0 2px 6px rgba(0,0,0,0.35); flex-shrink:0; margin-top:2px;" title="2nd Option: ${sName} (${sHex})"></span>
+            <div style="min-width:0; flex:1;">
+              <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                <span style="font-size:0.66rem; font-weight:800; padding:1px 6px; border-radius:999px; background:rgba(255,255,255,0.1); color:var(--text-secondary); letter-spacing:0.3px;">2ND OPTION</span>
+                <span style="font-size:0.86rem; font-weight:700; color:var(--text);">${sName}</span>
+              </div>
+              <div style="font-size:0.71rem; color:var(--text-secondary); margin-top:2px;">
+                <strong style="color:var(--text); font-weight:600;">${sCut}</strong>${sReason ? ` · ${sReason}` : ''}
+              </div>
+            </div>
+          </div>` : ''}
+        </div>
+      </div>
+      <span class="item-emoji" title="1st: ${fName}${sName ? ` · 2nd: ${sName}` : ''}">${buildGarmentMiniIconSvg({ subType: 'Sock', category: 'accessories', color: first.hex || '#1e293b', secondaryColor: second ? second.hex : '' })}</span>
     </div>`;
 }
 
@@ -12294,6 +13192,16 @@ function renderOutfit() {
   // 7. EXTRA ACCESSORY (Watch, Scarf, Bag, Umbrella, Sunglasses)
   if (outfit.accessory) {
     items += renderOutfitItem(outfit.accessory, 'Finishing Accessory', `✨ #${stepNum++} · Accessory`);
+  }
+
+  // 8. AT THE VERY END (after all other pieces are selected): Socks Colour 1st & 2nd Option
+  outfit.socksRec = proposeSocksForOutfit(outfit, {
+    context: 'main',
+    tempC: currentTemp,
+    formality: typeof getDayFormality === 'function' ? getDayFormality() : 'casual'
+  });
+  if (outfit.socksRec) {
+    items += renderSocksOutfitRow(outfit.socksRec, `🧦 #${stepNum++} · Socks (1st & 2nd)`, 'main');
   }
 
   const rot = outfit.rotationStatus || null;
@@ -12636,6 +13544,25 @@ function renderTomorrowPreview() {
     previewOutfit.accessory ? { role: 'Accessory', item: previewOutfit.accessory } : null
   ].filter(p => p && p.item);
 
+  const previewSocks = proposeSocksForOutfit(previewOutfit, {
+    context: 'main',
+    tempC: tomorrowWx.temp ?? 20,
+    formality: tomorrowFormality
+  });
+  const socksPreviewHtml = (previewSocks && previewSocks.first)
+    ? `<div class="tomorrow-preview-item">
+         <div class="tomorrow-preview-thumb" style="display:flex; align-items:center; justify-content:center; gap:4px; background:rgba(15,23,42,0.5);">
+           <span style="width:16px; height:16px; border-radius:50%; background:${escapeHtml(previewSocks.first.hex)}; border:1.5px solid #fff;"></span>
+           ${previewSocks.second ? `<span style="width:14px; height:14px; border-radius:50%; background:${escapeHtml(previewSocks.second.hex)}; border:1.5px solid rgba(255,255,255,0.8);"></span>` : ''}
+         </div>
+         <div class="tomorrow-preview-meta">
+           <div class="tomorrow-preview-role">🧦 Socks (1st / 2nd)</div>
+           <div class="tomorrow-preview-name" title="1st: ${escapeHtml(previewSocks.first.colorName)}${previewSocks.second ? ` · 2nd: ${escapeHtml(previewSocks.second.colorName)}` : ''}">1st: ${escapeHtml(previewSocks.first.colorName)}</div>
+           <div class="tomorrow-preview-sub">${previewSocks.second ? `2nd: ${escapeHtml(previewSocks.second.colorName)}` : escapeHtml(previewSocks.cutLabel || '')}</div>
+         </div>
+       </div>`
+    : '';
+
   const cardsHtml = pieces.map(({ role, item }) => {
     const imgSrc = (typeof getItemDisplayPhotoSrc === 'function' ? getItemDisplayPhotoSrc(item) : '') || item.image || item.photo || '';
     const thumb = imgSrc
@@ -12650,7 +13577,7 @@ function renderTomorrowPreview() {
           <div class="tomorrow-preview-sub">${escapeHtml(item.subType || item.category || '')}</div>
         </div>
       </div>`;
-  }).join('');
+  }).join('') + socksPreviewHtml;
 
   const exNote = previewEx && previewEx.top && previewEx.bottom
     ? `<span>🏃 <strong>Morning Exercise:</strong> ${escapeHtml(previewEx.top.name)}${previewEx.secondLayer ? ` + ${escapeHtml(previewEx.secondLayer.name)}` : ''} + ${escapeHtml(previewEx.bottom.name)} + ${escapeHtml(previewEx.shoe?.name || '')}</span>`
@@ -12846,10 +13773,16 @@ function generateExerciseOutfit(avoidIds = [], opts = {}) {
     ? weather.hourly[0].temp
     : (weather && typeof weather.temp === 'number' ? weather.temp : 18);
 
-  const rawTopsPool = pool.filter(i => i.category === 'tops' && !isItemDisliked(i));
+  const exUnavailIds = typeof getUnavailableIdSet === 'function' ? getUnavailableIdSet(refDateKey) : new Set();
+  const excludeExUnavail = (arr) => {
+    const avail = arr.filter(i => !exUnavailIds.has(i.id));
+    return avail.length > 0 ? avail : arr;
+  };
+
+  const rawTopsPool = excludeExUnavail(pool.filter(i => i.category === 'tops' && !isItemDisliked(i)));
   let validExTops = rawTopsPool.filter(i => !isNonExerciseBaseTop(i));
   if (!validExTops.length && pool !== wardrobe) {
-    validExTops = wardrobe.filter(i => i.category === 'tops' && !isItemDisliked(i) && !isNonExerciseBaseTop(i));
+    validExTops = excludeExUnavail(wardrobe.filter(i => i.category === 'tops' && !isItemDisliked(i) && !isNonExerciseBaseTop(i)));
   }
   const baseNonSwimTops = rawTopsPool.filter(i => !isSwimwearItem(i) && isBaseTop(i));
   const nonSwimTops = rawTopsPool.filter(i => !isSwimwearItem(i));
@@ -12857,15 +13790,15 @@ function generateExerciseOutfit(avoidIds = [], opts = {}) {
     : (baseNonSwimTops.length ? baseNonSwimTops
     : (nonSwimTops.length ? nonSwimTops : rawTopsPool));
 
-  const rawBottomsPool = pool.filter(i => i.category === 'bottoms' && !isItemDisliked(i));
+  const rawBottomsPool = excludeExUnavail(pool.filter(i => i.category === 'bottoms' && !isItemDisliked(i)));
   const comfBottoms = rawBottomsPool.filter(i => !isNonExerciseStreetBottom(i) && !isSwimwearItem(i));
   const nonSwimBottoms = rawBottomsPool.filter(i => !isSwimwearItem(i));
   const bottomsPool = comfBottoms.length ? comfBottoms : (nonSwimBottoms.length ? nonSwimBottoms : rawBottomsPool);
 
-  const rawShoesPool = pool.filter(i => isShoeCategoryItem(i) && !isItemDisliked(i));
+  const rawShoesPool = excludeExUnavail(pool.filter(i => isShoeCategoryItem(i) && !isItemDisliked(i)));
   let exValidShoes = rawShoesPool.filter(i => !isNonExerciseShoe(i));
   if (!exValidShoes.length && pool !== wardrobe) {
-    exValidShoes = wardrobe.filter(i => isShoeCategoryItem(i) && !isItemDisliked(i) && !isNonExerciseShoe(i));
+    exValidShoes = excludeExUnavail(wardrobe.filter(i => isShoeCategoryItem(i) && !isItemDisliked(i) && !isNonExerciseShoe(i)));
   }
   const shoesPool = exValidShoes.length ? exValidShoes : rawShoesPool;
   if (!topsPool.length || !bottomsPool.length || !shoesPool.length) return null;
@@ -13015,7 +13948,7 @@ function generateExerciseOutfit(avoidIds = [], opts = {}) {
 
   let secondLayer = null;
   if (exerciseSecondLayer) {
-    const layerPool = pool.filter(i => i.id !== top.id && isExerciseSecondLayerCandidate(i));
+    const layerPool = pool.filter(i => i.id !== top.id && !exUnavailIds.has(i.id) && isExerciseSecondLayerCandidate(i));
     if (layerPool.length) {
       secondLayer = pickBest(layerPool, (l) => {
         let s = isStrictSportPiece(l) ? 26 : 14;
@@ -13112,23 +14045,23 @@ function swapDislikedExercisePiece(itemId, excludedIds) {
       };
       const findAlt = (src) => {
         const sportStrictAlt = src.find(w =>
-          matchesSlotCat(w) && w.id !== itemId && w.id !== ex.secondLayer?.id
+          matchesSlotCat(w) && w.id !== itemId && w.id !== ex.secondLayer?.id && !isItemUnavailableOnDate(w)
           && !isItemDisliked(w) && !isSwimwearItem(w) && isSlotValid(w) && isStrictSportPiece(w)
         );
         if (sportStrictAlt) return sportStrictAlt;
         const strictAlt = src.find(w =>
-          matchesSlotCat(w) && w.id !== itemId && w.id !== ex.secondLayer?.id
+          matchesSlotCat(w) && w.id !== itemId && w.id !== ex.secondLayer?.id && !isItemUnavailableOnDate(w)
           && !isItemDisliked(w) && !isSwimwearItem(w) && isSlotValid(w)
         );
         if (strictAlt) return strictAlt;
         if (slot === 'top') {
           // Never fall back to a mid-layer (sweatshirt, pullover, hoodie, sweater) as Layer 1 workout top
           return src.find(w =>
-            matchesSlotCat(w) && w.id !== itemId && w.id !== ex.secondLayer?.id
+            matchesSlotCat(w) && w.id !== itemId && w.id !== ex.secondLayer?.id && !isItemUnavailableOnDate(w)
             && !isItemDisliked(w) && !isSwimwearItem(w) && isBaseTop(w)
           ) || null;
         }
-        return src.find(w => matchesSlotCat(w) && w.id !== itemId && !isItemDisliked(w) && !isSwimwearItem(w));
+        return src.find(w => matchesSlotCat(w) && w.id !== itemId && !isItemUnavailableOnDate(w) && !isItemDisliked(w) && !isSwimwearItem(w));
       };
       replacement = findAlt(pool) || (pool !== wardrobe ? findAlt(wardrobe) : null);
     }
@@ -13234,20 +14167,24 @@ function renderExerciseOutfit() {
   }
 
   const todayExDisliked = typeof getTodayDislikedIds === 'function' ? getTodayDislikedIds() : new Set();
-  const hasValidExBaseTop = wardrobe.some(w => w.category === 'tops' && !isItemDisliked(w) && !isNonExerciseBaseTop(w));
+  const hasValidExBaseTop = wardrobe.some(w => w.category === 'tops' && !isItemDisliked(w) && !isItemUnavailableOnDate(w, todayStr) && !isNonExerciseBaseTop(w));
   const hasStrictSportTop = wardrobe.some(w =>
-    w.category === 'tops' && !isItemDisliked(w) && !todayExDisliked.has(w.id)
+    w.category === 'tops' && !isItemDisliked(w) && !isItemUnavailableOnDate(w, todayStr) && !todayExDisliked.has(w.id)
     && !isNonExerciseBaseTop(w) && isStrictSportPiece(w)
   );
-  const hasValidExSecondLayer = wardrobe.some(w => isExerciseSecondLayerCandidate(w) && w.id !== activeExerciseOutfit?.top?.id);
+  const hasValidExSecondLayer = wardrobe.some(w => isExerciseSecondLayerCandidate(w) && !isItemUnavailableOnDate(w, todayStr) && w.id !== activeExerciseOutfit?.top?.id);
+  const hasAvailExBottomAlt = wardrobe.some(w => w.category === 'bottoms' && w.id !== activeExerciseOutfit?.bottom?.id && !isItemDisliked(w) && !isItemUnavailableOnDate(w, todayStr) && !isSwimwearItem(w));
+  const hasAvailExShoeAlt = wardrobe.some(w => isShoeCategoryItem(w) && w.id !== activeExerciseOutfit?.shoe?.id && !isItemDisliked(w) && !isItemUnavailableOnDate(w, todayStr) && !isNonExerciseShoe(w));
   const topInvalid = !!(activeExerciseOutfit?.top && (
     isItemDisliked(activeExerciseOutfit.top)
+    || (isItemUnavailableOnDate(activeExerciseOutfit.top, todayStr) && hasValidExBaseTop)
     || isSwimwearItem(activeExerciseOutfit.top)
     || (hasValidExBaseTop && isNonExerciseBaseTop(activeExerciseOutfit.top))
     || (hasStrictSportTop && !isStrictSportPiece(activeExerciseOutfit.top))
   ));
   const secondLayerInvalid = !!(activeExerciseOutfit?.secondLayer && (
     isItemDisliked(activeExerciseOutfit.secondLayer)
+    || isItemUnavailableOnDate(activeExerciseOutfit.secondLayer, todayStr)
     || !isExerciseSecondLayerCandidate(activeExerciseOutfit.secondLayer)
     || activeExerciseOutfit.secondLayer.id === activeExerciseOutfit.top?.id
   ));
@@ -13257,7 +14194,9 @@ function renderExerciseOutfit() {
     || topInvalid
     || secondLayerInvalid
     || isItemDisliked(activeExerciseOutfit.bottom)
+    || (isItemUnavailableOnDate(activeExerciseOutfit.bottom, todayStr) && hasAvailExBottomAlt)
     || isItemDisliked(activeExerciseOutfit.shoe)
+    || (isItemUnavailableOnDate(activeExerciseOutfit.shoe, todayStr) && hasAvailExShoeAlt)
     || isNonExerciseStreetBottom(activeExerciseOutfit.bottom)
     || isSwimwearItem(activeExerciseOutfit.bottom)
     || isNonExerciseShoe(activeExerciseOutfit.shoe)
@@ -13270,8 +14209,8 @@ function renderExerciseOutfit() {
     if (!picked) { section.innerHTML = ''; return; }
     const sameDay = activeExerciseOutfit && activeExerciseOutfit.date === todayStr;
     const validTop = sameDay && activeExerciseOutfit.top && !topInvalid;
-    const validBottom = sameDay && activeExerciseOutfit.bottom && !isItemDisliked(activeExerciseOutfit.bottom) && !isSwimwearItem(activeExerciseOutfit.bottom) && !isNonExerciseStreetBottom(activeExerciseOutfit.bottom) && (!exercisePreferShorts || isShortsBottom(activeExerciseOutfit.bottom));
-    const validShoe = sameDay && activeExerciseOutfit.shoe && !isItemDisliked(activeExerciseOutfit.shoe) && !isNonExerciseShoe(activeExerciseOutfit.shoe);
+    const validBottom = sameDay && activeExerciseOutfit.bottom && !isItemDisliked(activeExerciseOutfit.bottom) && !(isItemUnavailableOnDate(activeExerciseOutfit.bottom, todayStr) && hasAvailExBottomAlt) && !isSwimwearItem(activeExerciseOutfit.bottom) && !isNonExerciseStreetBottom(activeExerciseOutfit.bottom) && (!exercisePreferShorts || isShortsBottom(activeExerciseOutfit.bottom));
+    const validShoe = sameDay && activeExerciseOutfit.shoe && !isItemDisliked(activeExerciseOutfit.shoe) && !(isItemUnavailableOnDate(activeExerciseOutfit.shoe, todayStr) && hasAvailExShoeAlt) && !isNonExerciseShoe(activeExerciseOutfit.shoe);
     const validSecond = sameDay && activeExerciseOutfit.secondLayer && !secondLayerInvalid;
     activeExerciseOutfit = {
       date: todayStr,
@@ -13293,6 +14232,14 @@ function renderExerciseOutfit() {
   }
   itemsHtml += renderOutfitItem(ex.bottom, 'Exercise Pants / Shorts', `🩳 #${step++} · Bottom`, 'exercise');
   itemsHtml += renderOutfitItem(ex.shoe, 'Exercise Shoes / Trainers', `👟 #${step++} · Shoes`, 'exercise');
+  ex.socksRec = proposeSocksForOutfit(ex, {
+    context: 'exercise',
+    tempC: ex.morningTemp,
+    formality: 'athleisure'
+  });
+  if (ex.socksRec) {
+    itemsHtml += renderSocksOutfitRow(ex.socksRec, `🧦 #${step++} · Workout Socks`, 'exercise');
+  }
   const itemCount = ex.secondLayer ? 4 : 3;
 
   section.innerHTML = `
@@ -13545,12 +14492,19 @@ function hydrateAIDailyOutfitFromPicked(picked, currentTemp, hydrateOpts = {}) {
   if (!top || !bottom || !shoe) return null;
 
   const targetDate = hydrateOpts.targetDate || null;
+  const refKey = hydrateOpts.referenceDateKey || (targetDate ? isoDate(targetDate) : getOutfitDayKey());
+  if (isItemDisliked(top) || isItemDisliked(bottom) || isItemDisliked(shoe)) return null;
+  if (isItemUnavailableOnDate(top, refKey) && wardrobe.some(w => w.id !== top.id && w.category === 'tops' && !isItemDisliked(w) && !isItemUnavailableOnDate(w, refKey))) return null;
+  if (isItemUnavailableOnDate(bottom, refKey) && wardrobe.some(w => w.id !== bottom.id && w.category === 'bottoms' && !isItemDisliked(w) && !isItemUnavailableOnDate(w, refKey))) return null;
+  if (isItemUnavailableOnDate(shoe, refKey) && wardrobe.some(w => w.id !== shoe.id && isShoeCategoryItem(w) && !isItemDisliked(w) && !isItemUnavailableOnDate(w, refKey))) return null;
   const wxOverride = hydrateOpts.wxOverride || null;
   const bp = buildPersonalStyleBlueprint();
   const sInfo = getLocationSeasonInfo(targetDate || undefined, wxOverride || undefined);
   const effectiveLayerOverride = hydrateOpts.targetLayerOverride !== undefined ? hydrateOpts.targetLayerOverride : layerOverride;
   let midLayer = findById(picked.midLayerId);
   let outerwear = findById(picked.outerwearId);
+  if (midLayer && (isItemDisliked(midLayer) || isItemUnavailableOnDate(midLayer, refKey))) midLayer = null;
+  if (outerwear && (isItemDisliked(outerwear) || isItemUnavailableOnDate(outerwear, refKey))) outerwear = null;
   const targetF = String(hydrateOpts.targetFormality || (typeof getDayFormality === 'function' ? getDayFormality(targetDate || new Date()) : 'casual')).toLowerCase();
 
   // Strictly enforce manual layer override so 1-Layer mode never shows extra layers
@@ -14792,7 +15746,7 @@ function isPreparedNextDayOutfitValid(todayKey = getOutfitDayKey()) {
   const mid = findById(nextMain.midLayerId);
   const outer = findById(nextMain.outerwearId);
   if (!top || !bottom || !shoe) return false;
-  if ([top, bottom, shoe, mid, outer].some(it => it && isItemDisliked(it))) return false;
+  if ([top, bottom, shoe, mid, outer].some(it => it && (isItemDisliked(it) || isItemUnavailableOnDate(it, tomorrowKey)))) return false;
 
   // Ensure Tomorrow's prepared outfit never repeats Today's active pieces whenever an alternative exists
   const todayUsed = getTodayCorePieceIdSet(todayKey);
@@ -14865,7 +15819,7 @@ function getHydratedPreparedTomorrowBundle(todayKey = getOutfitDayKey()) {
     const exSecond = nextEx.secondLayerId ? wardrobe.find(w => w.id === nextEx.secondLayerId) : null;
     const exBottom = wardrobe.find(w => w.id === nextEx.bottomId);
     const exShoe = wardrobe.find(w => w.id === nextEx.shoeId);
-    if (exTop && exBottom && exShoe && ![exTop, exSecond, exBottom, exShoe].some(it => it && isItemDisliked(it))) {
+    if (exTop && exBottom && exShoe && ![exTop, exSecond, exBottom, exShoe].some(it => it && (isItemDisliked(it) || isItemUnavailableOnDate(it, tomorrowKey)))) {
       exerciseOutfit = {
         date: tomorrowKey,
         top: exTop,
@@ -14904,7 +15858,7 @@ function promotePreparedNextDayOutfitsIfReady(todayStr = getOutfitDayKey()) {
         const shoe = findById(nextMain.shoeId);
         const midLayer = findById(nextMain.midLayerId);
         const outerwear = findById(nextMain.outerwearId);
-        if (top && bottom && shoe && ![top, bottom, shoe, midLayer, outerwear].some(it => it && isItemDisliked(it))) {
+        if (top && bottom && shoe && ![top, bottom, shoe, midLayer, outerwear].some(it => it && (isItemDisliked(it) || isItemUnavailableOnDate(it, todayStr)))) {
           const sInfo = getLocationSeasonInfo();
           const targetF = typeof getDayFormality === 'function' ? getDayFormality() : 'casual';
           const aiMeta = nextMain.aiDailyMeta
@@ -14967,7 +15921,7 @@ function promotePreparedNextDayOutfitsIfReady(todayStr = getOutfitDayKey()) {
         const exSecond = nextEx.secondLayerId ? wardrobe.find(w => w.id === nextEx.secondLayerId) : null;
         const exBottom = wardrobe.find(w => w.id === nextEx.bottomId);
         const exShoe = wardrobe.find(w => w.id === nextEx.shoeId);
-        if (exTop && exBottom && exShoe && ![exTop, exSecond, exBottom, exShoe].some(it => it && isItemDisliked(it))) {
+        if (exTop && exBottom && exShoe && ![exTop, exSecond, exBottom, exShoe].some(it => it && (isItemDisliked(it) || isItemUnavailableOnDate(it, todayStr)))) {
           try {
             localStorage.setItem('wtw_exercise_outfit_today', JSON.stringify({
               engineVersion: 3,
@@ -15581,9 +16535,10 @@ function reassignOutfitLocalForOccasion(occasionText) {
   const isWorkEvent = /\b(meeting|office|interview|conference|presentation|client|business|work|workshop)\b/.test(txt);
   const isRainCold = /\b(rain|storm|wind|cold|chilly|night|evening|winter|snow)\b/.test(txt);
 
+  const unavailNow = typeof getUnavailableIdSet === 'function' ? getUnavailableIdSet() : new Set();
   const byCat = { tops: [], bottoms: [], shoes: [], outerwear: [], accessories: [] };
   wardrobe.forEach(it => {
-    if (isItemDisliked(it)) return;
+    if (isItemDisliked(it) || unavailNow.has(it.id)) return;
     if (byCat[it.category]) byCat[it.category].push(it);
     else byCat.accessories.push(it);
   });
@@ -15689,7 +16644,10 @@ async function reassignOutfitForSpecialOccasion() {
       ? getActiveTripContext().checklistItems
       : wardrobe;
     if (geminiKey) {
-      const compactWardrobe = activePool.filter(it => !isItemDisliked(it)).map(it => ({
+      const unavailForOccasion = typeof getUnavailableIdSet === 'function' ? getUnavailableIdSet() : new Set();
+      const nonDislikedPool = activePool.filter(it => !isItemDisliked(it));
+      const availPool = nonDislikedPool.filter(it => !unavailForOccasion.has(it.id));
+      const compactWardrobe = (availPool.length >= 3 ? availPool : nonDislikedPool).map(it => ({
         id: it.id,
         name: it.name,
         category: it.category,
@@ -15879,6 +16837,13 @@ function renderFilters() {
     const label = c === 'all' ? 'All' : (getCategoryEmoji(c) + ' ' + getCategoryLabel(c));
     return `<button class="filter-chip ${activeFilter === c ? 'active' : ''}" onclick="setFilter('${escapeHtml(c)}')">${escapeHtml(label)}</button>`;
   }).join('');
+  const washingItems = (wardrobe || []).filter(it => it && typeof isItemUnavailableOnDate === 'function' && isItemUnavailableOnDate(it));
+  const washingCount = washingItems.length;
+  const isWashActive = activeFilter === 'washing';
+  const washStyle = !isWashActive && washingCount > 0
+    ? 'border-color:rgba(56,189,248,0.5); color:#7dd3fc; background:rgba(56,189,248,0.12);'
+    : '';
+  const washingChipHtml = `<button class="filter-chip ${isWashActive ? 'active' : ''}" style="${washStyle}" onclick="setFilter('washing')" title="Pieces marked Not Available for 2 days while being washed">🧺 Washing (${washingCount})</button>`;
   const isDisActive = activeFilter === 'disabled';
   const disStyle = !isDisActive && disabledCount > 0
     ? (longDisabledCount > 0
@@ -15889,7 +16854,7 @@ function renderFilters() {
     ? `${disabledCount} disabled/blocked piece(s) — ${longDisabledCount} disabled for 14+ days`
     : 'View disabled or blocked wardrobe pieces to make sure nothing stays off by mistake';
   const disabledChipHtml = `<button class="filter-chip ${isDisActive ? 'active' : ''}" style="${disStyle}" onclick="setFilter('disabled')" title="${escapeHtml(disTitle)}">${longDisabledCount > 0 ? '⚠️ ' : '🚫 '}Disabled (${disabledCount})</button>`;
-  group.innerHTML = catHtml + disabledChipHtml;
+  group.innerHTML = catHtml + washingChipHtml + disabledChipHtml;
 }
 
 function setFilter(f) {
@@ -16002,7 +16967,7 @@ function renderWardrobe() {
   const grid = document.getElementById('wardrobe-grid');
   const empty = document.getElementById('wardrobe-empty');
   const tripCtx = (typeof getActiveTripContext === 'function') ? getActiveTripContext() : null;
-  const activeWardrobePool = (tripCtx && activeFilter !== 'disabled') ? tripCtx.checklistItems : wardrobe;
+  const activeWardrobePool = (tripCtx && activeFilter !== 'disabled' && activeFilter !== 'washing') ? tripCtx.checklistItems : wardrobe;
   let tripNoticeEl = document.getElementById('wardrobe-trip-notice');
   if (!tripNoticeEl && grid && grid.parentElement) {
     tripNoticeEl = document.createElement('div');
@@ -16010,7 +16975,20 @@ function renderWardrobe() {
     grid.parentElement.insertBefore(tripNoticeEl, grid);
   }
   if (tripNoticeEl) {
-    if (activeFilter === 'disabled') {
+    if (activeFilter === 'washing') {
+      const allWashing = (wardrobe || []).filter(it => it && typeof isItemUnavailableOnDate === 'function' && isItemUnavailableOnDate(it));
+      tripNoticeEl.innerHTML = allWashing.length > 0
+        ? `<div class="card" style="margin-bottom:12px; padding:10px 14px; border:1px solid rgba(56,189,248,0.4); background:rgba(56,189,248,0.08); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+             <div style="font-size:0.82rem; color:var(--text);">
+               🧺 <strong>${allWashing.length} Piece${allWashing.length === 1 ? '' : 's'} Marked Not Available (2-Day Wash Pause)</strong> — automatically returns to rotation after 2 days
+             </div>
+             <div style="display:flex; gap:8px; flex-wrap:wrap;">
+               <button type="button" class="btn btn-primary btn-sm" onclick="clearAllUnavailableItems()">✅ Mark All Clean (${allWashing.length})</button>
+               <button type="button" class="btn btn-secondary btn-sm" onclick="setFilter('all')">← Show All Clothes</button>
+             </div>
+           </div>`
+        : '';
+    } else if (activeFilter === 'disabled') {
       const allDisabled = (wardrobe || []).filter(it => it && (it.disabled === true || isItemDisliked(it)));
       const directDisabledCount = allDisabled.filter(it => it.disabled === true).length;
       const longCount = allDisabled.filter(it => getDisabledDurationInfo(it)?.isLongDisabled).length;
@@ -16041,9 +17019,11 @@ function renderWardrobe() {
   }
   let items = activeFilter === 'all'
     ? [...activeWardrobePool]
-    : activeFilter === 'disabled'
-      ? activeWardrobePool.filter(it => it && (it.disabled === true || isItemDisliked(it)))
-      : activeWardrobePool.filter(it => it.category === activeFilter);
+    : activeFilter === 'washing'
+      ? activeWardrobePool.filter(it => it && typeof isItemUnavailableOnDate === 'function' && isItemUnavailableOnDate(it))
+      : activeFilter === 'disabled'
+        ? activeWardrobePool.filter(it => it && (it.disabled === true || isItemDisliked(it)))
+        : activeWardrobePool.filter(it => it.category === activeFilter);
 
   if (activeWardrobePool.length === 0) {
     grid.style.display = 'none';
@@ -16055,7 +17035,14 @@ function renderWardrobe() {
   grid.style.display = 'grid';
 
   if (items.length === 0) {
-    grid.innerHTML = activeFilter === 'disabled'
+    grid.innerHTML = activeFilter === 'washing'
+      ? `<div style="grid-column:1/-1; text-align:center; padding:36px 20px; border-radius:14px; border:1px solid rgba(56,189,248,0.32); background:rgba(56,189,248,0.07);">
+           <div style="font-size:2rem; margin-bottom:6px;">🧺</div>
+           <strong style="font-size:0.98rem; color:#7dd3fc; display:block; margin-bottom:4px;">Nothing in the wash!</strong>
+           <span style="font-size:0.82rem; color:var(--text-secondary); display:block; margin-bottom:12px;">No pieces are currently on a 2-day Not Available wash pause.</span>
+           <button type="button" class="btn btn-secondary btn-sm" onclick="setFilter('all')">Show All Clothes</button>
+         </div>`
+      : activeFilter === 'disabled'
       ? `<div style="grid-column:1/-1; text-align:center; padding:36px 20px; border-radius:14px; border:1px solid rgba(16,185,129,0.32); background:rgba(16,185,129,0.07);">
            <div style="font-size:2rem; margin-bottom:6px;">✅</div>
            <strong style="font-size:0.98rem; color:#6ee7b7; display:block; margin-bottom:4px;">Nothing disabled or blocked!</strong>
@@ -16126,10 +17113,12 @@ function renderWardrobe() {
          <div class="card-emoji">${emoji}</div>`;
 
     const isDisabled = item.disabled === true;
+    const unavailInfo = typeof getItemUnavailableInfo === 'function' ? getItemUnavailableInfo(item) : null;
+    const isWashing = Boolean(unavailInfo);
     const dislikeReason = !isDisabled && isItemDisliked(item) && typeof getItemDislikeReason === 'function' ? getItemDislikeReason(item) : '';
     const safeDislikeReason = dislikeReason.replace(/'/g, "\\'");
     return `
-      <div class="clothing-card" style="animation-delay:${idx * 0.04}s;${(isDisabled || dislikeReason) ? ' opacity:0.62; border:1.5px dashed #fca5a5;' : ''}">
+      <div class="clothing-card" style="animation-delay:${idx * 0.04}s;${(isDisabled || dislikeReason) ? ' opacity:0.62; border:1.5px dashed #fca5a5;' : (isWashing ? ' opacity:0.82; border:1.5px dashed #38bdf8;' : '')}">
         <div class="card-actions">
           <div class="card-actions-left">
             <span class="card-actions-swatch" style="background:${item.color}" title="Primary Color"></span>
@@ -16137,6 +17126,11 @@ function renderWardrobe() {
             <span class="card-actions-cat">${escapeHtml(getCategoryLabel(item.category))}</span>
           </div>
           <div class="card-actions-btns">
+            <button type="button" class="icon-btn"
+                    style="${isWashing ? 'background:#e0f2fe; color:#0369a1; border:1px solid #7dd3fc;' : 'background:#f8fafc; color:#475569; border:1px solid #cbd5e1;'}"
+                    onclick="event.stopPropagation(); toggleWardrobeItemUnavailable('${item.id}')"
+                    title="${isWashing ? `Mark ${escapeHtml(item.name)} clean & available now (currently back ${escapeHtml(unavailInfo.availableLabel)})` : `Mark ${escapeHtml(item.name)} Not Available for 2 days (washing)`}"
+                    aria-label="${isWashing ? 'Mark Clean' : 'Mark Washing (2d)'}">🧺</button>
             <button type="button" class="icon-btn"
                     style="${isDisabled ? 'background:#dcfce7; color:#15803d; border:1px solid #86efac;' : 'background:#fef2f2; color:#b91c1c; border:1px solid #fecaca;'}"
                     onclick="event.stopPropagation(); toggleWardrobeItemDisabled('${item.id}')"
@@ -16151,6 +17145,7 @@ function renderWardrobe() {
         <div class="card-sub">${escapeHtml(item.subType)}</div>
         ${item.aiDescription ? `<div style="font-size:0.72rem; color:var(--text-secondary); margin:-4px 0 8px; line-height:1.35; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;" title="${escapeHtml(item.aiDescription)}">🤖 ${escapeHtml(item.aiDescription)}</div>` : ''}
         <div class="card-badges">
+          ${isWashing ? `<span class="badge" onclick="event.stopPropagation(); clearItemUnavailable('${item.id}')" style="cursor:pointer; background:#e0f2fe; color:#0369a1; border:1px solid #7dd3fc;" title="Paused for 2 days while being washed (back ${escapeHtml(unavailInfo.availableLabel)}) — tap if clean early">${escapeHtml(unavailInfo.badgeLabel)} (Tap if Clean)</span>` : ''}
           ${isDisabled ? `<span class="badge" onclick="event.stopPropagation(); toggleWardrobeItemDisabled('${item.id}')" style="cursor:pointer; ${disabledInfo?.isLongDisabled ? 'background:#fffbeb; color:#b45309; border:1px solid #fcd34d;' : 'background:#fef2f2; color:#b91c1c; border:1px solid #fecaca;'}" title="Disabled${disabledInfo?.ts ? ` since ${escapeHtml(disabledInfo.dateLabel)}` : ''} — tap to re-enable">${disabledInfo?.isLongDisabled ? '⚠️' : '🚫'} Disabled${disabledInfo?.shortLabel && disabledInfo.shortLabel !== 'Disabled earlier' ? ` · ${escapeHtml(disabledInfo.shortLabel)}` : ''} (Tap to Enable)</span>` : ''}
           ${dislikeReason ? `<span class="badge" onclick="event.stopPropagation(); unblockDislikedTerm('${safeDislikeReason}')" style="cursor:pointer; background:#fef2f2; color:#b91c1c; border:1px solid #fecaca;" title="Blocked by Dislike filter: ${escapeHtml(dislikeReason)}. Tap to unblock.">🚫 Blocked: "${escapeHtml(dislikeReason)}" (Tap to Unblock)</span>` : ''}
           <span class="badge badge-wear-count" onclick="event.stopPropagation(); incrementItemWear('${item.id}')" style="cursor:pointer;" title="Times worn (tap to add +1)">👕 Worn ${wearCount}×</span>
@@ -21016,6 +22011,31 @@ function buildGarmentSilhouettePaths(item) {
       <circle cx="136" cy="174" r="3.5" fill="${strokeHex}"/>
       <circle cx="152" cy="174" r="3.5" fill="${strokeHex}"/>
     `;
+  } else if (sub.includes('sock')) {
+    if (sub.includes('pair') && secHex) {
+      const secHsl = hexToHSL(secHex);
+      const secStroke = secHsl.l < 25 ? '#94a3b8' : '#1e293b';
+      silhouetteSvg = `
+        <g transform="translate(38, -8)">
+          <path d="M162 96 L210 96 L210 192 C210 212 230 222 254 228 C268 232 270 254 252 258 L174 258 C154 258 148 242 152 222 L162 184 Z" fill="${secHex}" stroke="${secStroke}" stroke-width="4" stroke-linejoin="round"/>
+          <line x1="162" y1="114" x2="210" y2="114" stroke="${secStroke}" stroke-width="3"/>
+        </g>
+        <g transform="translate(-28, 8)">
+          <path d="M162 96 L210 96 L210 192 C210 212 230 222 254 228 C268 232 270 254 252 258 L174 258 C154 258 148 242 152 222 L162 184 Z" fill="${hex}" stroke="${strokeHex}" stroke-width="4" stroke-linejoin="round"/>
+          <line x1="162" y1="114" x2="210" y2="114" stroke="${strokeHex}" stroke-width="3"/>
+          <path d="M153 226 Q175 224 182 257" fill="none" stroke="${highlightHex}" stroke-width="3"/>
+        </g>
+      `;
+    } else {
+      silhouetteSvg = `
+        <path d="M156 92 L208 92 L208 194 C208 214 232 224 258 232 C274 236 274 260 254 264 L168 264 C148 264 142 246 146 226 L156 184 Z" fill="${hex}" stroke="${strokeHex}" stroke-width="4" stroke-linejoin="round"/>
+        <line x1="156" y1="112" x2="208" y2="112" stroke="${strokeHex}" stroke-width="3.2"/>
+        <line x1="170" y1="92" x2="170" y2="112" stroke="${strokeHex}" stroke-width="2"/>
+        <line x1="184" y1="92" x2="184" y2="112" stroke="${strokeHex}" stroke-width="2"/>
+        <line x1="196" y1="92" x2="196" y2="112" stroke="${strokeHex}" stroke-width="2"/>
+        <path d="M147 228 Q172 226 178 262" fill="none" stroke="${highlightHex}" stroke-width="3"/>
+      `;
+    }
   } else if (sub.includes('watch')) {
     const dialHex = secHex || '#f8fafc';
     silhouetteSvg = `
@@ -24179,7 +25199,9 @@ function pickTripOutfit(day, items, usage, prev, avoidKey, recentPlans = []) {
 
   return withWeather(wx, () => {
     const suit = cat => {
-      const all = items.filter(i => i.category === cat && !/\b(pajama|pyjama|sleepwear|nightwear|pjs)\b/i.test(`${i.name || ''} ${i.subType || ''}`));
+      const rawCat = items.filter(i => i.category === cat && !/\b(pajama|pyjama|sleepwear|nightwear|pjs)\b/i.test(`${i.name || ''} ${i.subType || ''}`));
+      const availCat = rawCat.filter(i => !isItemUnavailableOnDate(i, day.date));
+      const all = availCat.length ? availCat : rawCat;
       const nonWorkDisallowed = isWorkDay ? all.filter(i => !isWorkDisallowedItem(i, target)) : all;
       const pool = nonWorkDisallowed.length ? nonWorkDisallowed : all;
       const ok = pool.filter(weatherSuitable);
@@ -24309,9 +25331,13 @@ function pickTripOutfit(day, items, usage, prev, avoidKey, recentPlans = []) {
 function pickTripExerciseOutfit(day, items, exUsage, prevEx, recentPlans = []) {
   if (!items || items.length < 3) return null;
   const morningTemp = typeof day.tmin === 'number' ? day.tmin : 18;
-  const topsRawAll = items.filter(i => i.category === 'tops' && !isItemDisliked(i));
+  const filterDayAvail = (arr) => {
+    const av = arr.filter(i => !isItemUnavailableOnDate(i, day.date));
+    return av.length ? av : arr;
+  };
+  const topsRawAll = filterDayAvail(items.filter(i => i.category === 'tops' && !isItemDisliked(i)));
   const topsValidEx = topsRawAll.filter(i => !isNonExerciseBaseTop(i));
-  const wardrobeValidExTops = wardrobe.filter(i => i.category === 'tops' && !isItemDisliked(i) && !isNonExerciseBaseTop(i));
+  const wardrobeValidExTops = filterDayAvail(wardrobe.filter(i => i.category === 'tops' && !isItemDisliked(i) && !isNonExerciseBaseTop(i)));
   const topsBaseFallback = topsRawAll.filter(i => !isSwimwearItem(i) && isBaseTop(i));
   const topsNonSwim = topsRawAll.filter(i => !isSwimwearItem(i));
   const topsRaw = topsValidEx.length
@@ -24319,10 +25345,10 @@ function pickTripExerciseOutfit(day, items, exUsage, prevEx, recentPlans = []) {
     : (wardrobeValidExTops.length ? wardrobeValidExTops
     : (topsBaseFallback.length ? topsBaseFallback
     : (topsNonSwim.length ? topsNonSwim : topsRawAll)));
-  const bottomsRaw = items.filter(i => i.category === 'bottoms' && !isItemDisliked(i));
-  const shoesRawAll = items.filter(i => isShoeCategoryItem(i) && !isItemDisliked(i));
+  const bottomsRaw = filterDayAvail(items.filter(i => i.category === 'bottoms' && !isItemDisliked(i)));
+  const shoesRawAll = filterDayAvail(items.filter(i => isShoeCategoryItem(i) && !isItemDisliked(i)));
   const shoesExValid = shoesRawAll.filter(i => !isNonExerciseShoe(i));
-  const wardrobeExShoes = wardrobe.filter(i => isShoeCategoryItem(i) && !isItemDisliked(i) && !isNonExerciseShoe(i));
+  const wardrobeExShoes = filterDayAvail(wardrobe.filter(i => isShoeCategoryItem(i) && !isItemDisliked(i) && !isNonExerciseShoe(i)));
   const shoesRaw = shoesExValid.length
     ? shoesExValid
     : (wardrobeExShoes.length ? wardrobeExShoes : shoesRawAll);
@@ -24657,6 +25683,22 @@ function renderPlanDay(d, p, i) {
       if (accIt) {
         rows += `<div class="trip-outfit-row"><span class="mini-swatch" style="background:${accIt.color}"></span><span class="trip-outfit-lbl">${labels.acc}</span><span>${escapeHtml(accIt.name)}</span></div>`;
       }
+    }
+
+    const midIt = p.items.mid ? wardrobe.find(w => w.id === p.items.mid) : null;
+    const tripSocks = proposeSocksForOutfit(
+      { top: topIt, midLayer: midIt, outerwear: outerIt, bottom: botIt, shoe: shoeIt, beltRec: computedBeltRec },
+      { context: 'main', tempC: typeof d.tmax === 'number' ? d.tmax : 20, formality: dayTarget(d) }
+    );
+    if (tripSocks && tripSocks.first) {
+      rows += `<div class="trip-outfit-row">
+        <span style="display:inline-flex; gap:3px; align-items:center;">
+          <span class="mini-swatch" style="background:${escapeHtml(tripSocks.first.hex)}" title="1st Option"></span>
+          ${tripSocks.second ? `<span class="mini-swatch" style="background:${escapeHtml(tripSocks.second.hex)}" title="2nd Option"></span>` : ''}
+        </span>
+        <span class="trip-outfit-lbl">🧦 Socks (1st / 2nd)</span>
+        <span><strong>1st:</strong> ${escapeHtml(tripSocks.first.colorName)}${tripSocks.second ? ` <small style="color:var(--text-secondary);">· <strong>2nd:</strong> ${escapeHtml(tripSocks.second.colorName)}</small>` : ''}</span>
+      </div>`;
     }
   } else {
     rows = `<div class="trip-issue">Not enough packed pieces suit this day's weather — add a top, bottom and shoes to your packing list.</div>`;
@@ -26538,12 +27580,14 @@ function buildAntigravityContextSnapshot() {
       outerwear: describeItem(o.outerwear),
       belt: o.beltRec?.beltItem ? describeItem(o.beltRec.beltItem) : (o.beltRec?.status || null),
       bottom: describeItem(o.bottom),
-      shoe: describeItem(o.shoe)
+      shoe: describeItem(o.shoe),
+      socks: o.socksRec?.first ? `1st: ${o.socksRec.first.colorName}${o.socksRec.second ? ` | 2nd: ${o.socksRec.second.colorName}` : ''}` : (o.socksRec?.status || null)
     } : null,
     exerciseOutfit: ex ? {
       top: describeItem(ex.top),
       bottom: describeItem(ex.bottom),
-      shoe: describeItem(ex.shoe)
+      shoe: describeItem(ex.shoe),
+      socks: ex.socksRec?.first ? `1st: ${ex.socksRec.first.colorName}${ex.socksRec.second ? ` | 2nd: ${ex.socksRec.second.colorName}` : ''}` : null
     } : null,
     nextDayPrepared: (() => {
       const nm = typeof getNextDayMainLock === 'function' ? getNextDayMainLock() : null;
@@ -26636,6 +27680,15 @@ async function pullFeedbackLogFromCloud() {
           try { localStorage.setItem('wtw_next_day_exercise_lock', JSON.stringify(data.nextDayExerciseLock)); } catch {}
         }
       }
+    }
+    if (data.unavailableItems && typeof data.unavailableItems === 'object' && typeof mergeUnavailableItemsMaps === 'function') {
+      const unavailClearedAt = Math.max(
+        parseInt(localStorage.getItem('wtw_unavailable_cleared_at') || '0', 10),
+        Number(data.unavailableClearedAt || 0)
+      );
+      if (unavailClearedAt) localStorage.setItem('wtw_unavailable_cleared_at', String(unavailClearedAt));
+      const mergedUnavail = mergeUnavailableItemsMaps(getUnavailableItemsMap(), data.unavailableItems, unavailClearedAt);
+      saveUnavailableItemsMap(mergedUnavail);
     }
     if (typeof promotePreparedNextDayOutfitsIfReady === 'function') {
       promotePreparedNextDayOutfitsIfReady(todayStr);
